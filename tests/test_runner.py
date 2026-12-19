@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import tempfile
 import threading
@@ -21,15 +22,9 @@ from agy_runner.git_ops import (
     push_branch,
 )
 from agy_runner.github import GitHubComment, GitHubIssue, GitHubPR
-from agy_runner.pipeline import (
-    BOT_MARKER,
-    handle_pr_comment,
-    matches_chat_trigger,
-    parse_tickets_from_issue_comments,
-    render_stack_table,
-    run_issue_pipeline,
-    upsert_stack_table,
-)
+from agy_runner.pipeline import parse_tickets_from_issue_comments, run_issue_pipeline
+from agy_runner.pr_chat import handle_pr_comment, matches_chat_trigger
+from agy_runner.stack import BOT_MARKER, render_stack_table, upsert_stack_table
 from agy_runner.state import IssueRunState, StackEntry, StateStore
 from agy_runner.watcher import ParallelWatcher, poll_once
 
@@ -98,55 +93,62 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(load_config(ok_path).max_concurrent_issues, 3)
 
     def test_init_and_add_repo_cli(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / "config.json"
-            rc1 = cli_main(
-                [
-                    "--config",
-                    str(cfg_path),
-                    "init",
-                    "--github-user",
-                    "alice",
-                    "--repo",
-                    "alice/repo-one",
-                    "--local-path",
-                    tmp,
-                ]
-            )
-            self.assertEqual(rc1, 0)
+        root = logging.getLogger()
+        prev_handlers = list(root.handlers)
+        prev_level = root.level
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg_path = Path(tmp) / "config.json"
+                rc1 = cli_main(
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "init",
+                        "--github-user",
+                        "alice",
+                        "--repo",
+                        "alice/repo-one",
+                        "--local-path",
+                        tmp,
+                    ]
+                )
+                self.assertEqual(rc1, 0)
 
-            rc2 = cli_main(
-                [
-                    "--config",
-                    str(cfg_path),
-                    "add-repo",
-                    "--repo",
-                    "alice/repo-two",
-                    "--local-path",
-                    tmp,
-                    "--default-branch",
-                    "master",
-                ]
-            )
-            self.assertEqual(rc2, 0)
+                rc2 = cli_main(
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "add-repo",
+                        "--repo",
+                        "alice/repo-two",
+                        "--local-path",
+                        tmp,
+                        "--default-branch",
+                        "master",
+                    ]
+                )
+                self.assertEqual(rc2, 0)
 
-            # Duplicate repo should be rejected cleanly
-            rc_dup = cli_main(
-                [
-                    "--config",
-                    str(cfg_path),
-                    "add-repo",
-                    "--repo",
-                    "alice/repo-two",
-                    "--local-path",
-                    tmp,
-                ]
-            )
-            self.assertEqual(rc_dup, 1)
+                # Duplicate repo should be rejected cleanly
+                rc_dup = cli_main(
+                    [
+                        "--config",
+                        str(cfg_path),
+                        "add-repo",
+                        "--repo",
+                        "alice/repo-two",
+                        "--local-path",
+                        tmp,
+                    ]
+                )
+                self.assertEqual(rc_dup, 1)
 
-            cfg = load_config(cfg_path)
-            self.assertEqual(len(cfg.repos), 2)
-            self.assertEqual(cfg.repos[1].repo, "alice/repo-two")
+                cfg = load_config(cfg_path)
+                self.assertEqual(len(cfg.repos), 2)
+                self.assertEqual(cfg.repos[1].repo, "alice/repo-two")
+        finally:
+            root.handlers[:] = prev_handlers
+            root.setLevel(prev_level)
             self.assertEqual(cfg.repos[1].default_branch, "master")
 
     def test_verbose_flag_works_before_or_after_subcommand(self) -> None:

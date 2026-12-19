@@ -136,17 +136,30 @@ def has_uncommitted_changes(worktree_dir: Path) -> bool:
     return bool(status.strip())
 
 
+def _remote_branch_exists(worktree_dir: Path, branch_name: str) -> bool:
+    proc = subprocess.run(
+        ["git", "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{branch_name}"],
+        cwd=str(worktree_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
 def push_branch(
     worktree_dir: Path, branch_name: str, *, force_with_lease: bool = False
 ) -> None:
     """Push current HEAD (attached or detached) to `origin/<branch_name>`."""
-    args = ["push", "origin", f"HEAD:refs/heads/{branch_name}"]
-    if force_with_lease:
-        args.insert(
-            1,
-            f"--force-with-lease=refs/heads/{branch_name}:origin/{branch_name}",
-        )
     with _repo_lock(worktree_dir):
+        args = ["push", "origin", f"HEAD:refs/heads/{branch_name}"]
+        if force_with_lease:
+            lease = (
+                f"refs/heads/{branch_name}:origin/{branch_name}"
+                if _remote_branch_exists(worktree_dir, branch_name)
+                else f"refs/heads/{branch_name}:"
+            )
+            args.insert(1, f"--force-with-lease={lease}")
         run_git(args, cwd=worktree_dir)
 
 

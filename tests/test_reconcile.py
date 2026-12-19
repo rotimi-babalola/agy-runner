@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import logging
+import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from agy_runner.agy import AgyResult
 from agy_runner.config import AgyConfig, RepoConfig, RunnerConfig
+from agy_runner.git_ops import checkout_branch, ensure_worktree, push_branch
 from agy_runner.github import GitHubError, GitHubIssue, GitHubPR
 from agy_runner.pipeline import run_issue_pipeline
 from agy_runner.stack import (
@@ -298,8 +302,9 @@ class TestPostMergeCompletion(unittest.TestCase):
             gh.get_pr.return_value = GitHubPR(50, "PR 50", "body", "https://x/50", "b1", "main", False, "MERGED")
             gh.close_issue.side_effect = GitHubError("transient 502")
 
-            # 1. First poll fails to close issue -> persists PR merged status, keeps issue ready.
-            with self.assertLogs("agy_runner.stack", level="ERROR") as cm_err:
+            # 1. First poll fails to close issue -> logs concise WARNING (no traceback),
+            #    persists PR merged status, keeps issue ready.
+            with self.assertLogs("agy_runner.stack", level="WARNING") as cm_err:
                 res1 = reconcile_merged_stacks(
                     config=cfg,
                     repo_cfg=repo_cfg,
@@ -308,7 +313,15 @@ class TestPostMergeCompletion(unittest.TestCase):
                     open_pr_numbers=set(),
                 )
             self.assertEqual(res1, [])
-            self.assertTrue(any("Failed finalizing merged stack" in line for line in cm_err.output))
+            self.assertTrue(
+                any("Failed finalizing merged stack" in line for line in cm_err.output)
+            )
+            self.assertTrue(
+                all(
+                    rec.levelno == logging.WARNING and rec.exc_info is None
+                    for rec in cm_err.records
+                )
+            )
             mid = store.get_issue("alice/app", 10)
             assert mid is not None
             self.assertEqual(mid.status, "ready")
@@ -471,13 +484,24 @@ class TestPostMergeCompletion(unittest.TestCase):
             watcher = ParallelWatcher(
                 config=cfg, gh=MagicMock(), agy=MagicMock(), state_store=store
             )
+            release = threading.Event()
+            started = threading.Barrier(3, timeout=5)
             try:
-                watcher._chats._active["alice/app#stack-10"] = MagicMock()
-                watcher._active_issue_by_repo["alice/app"] = 22
+                watcher._chats.try_submit(
+                    "alice/app#stack-10",
+                    lambda: (started.wait(), release.wait(timeout=5)),
+                    meta=("alice/app", 10),
+                )
+                watcher._issues.try_submit(
+                    "alice/app",
+                    lambda: (started.wait(), release.wait(timeout=5)),
+                    meta=("alice/app", 22),
+                )
+                started.wait()
                 self.assertEqual(watcher._busy_parent_issues("alice/app"), {10, 22})
                 self.assertEqual(watcher._busy_parent_issues("alice/other"), set())
             finally:
-                watcher._chats._active.clear()
+                release.set()
                 watcher.shutdown()
 
     @patch("agy_runner.pipeline.push_branch")
@@ -675,6 +699,152 @@ class TestPostMergeCompletion(unittest.TestCase):
             self.assertEqual(result.status, "completed")
             gh.close_issue.assert_called_once_with("alice/app", 10, reason="completed")
             mock_remove_wt.assert_called_once_with(repo_cfg.local_path, issue_wt)
+
+    @patch("agy_runner.pipeline.ensure_worktree")
+    def test_resume_all_merged_finalization_failure_marks_needs_human_not_ready(
+        self, _mock_wt: MagicMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, repo_cfg = self._make_config(tmp)
+            store = StateStore(tmp / "state.json")
+            store.save_issue(
+                IssueRunState(
+                    repo="alice/app",
+                    parent_issue=10,
+                    status="needs_human",
+                    tickets=[{"number": 11, "title": "Slice 1", "slug": "slice-1"}],
+                    stack=[
+                        StackEntry(11, "Slice 1", "ai/issue-10-01-slice-1", "main", 50, "https://x/50", "ready", 5),
+                    ],
+                )
+            )
+            gh = MagicMock()
+            gh.get_issue.return_value = GitHubIssue(
+                10, "Add exports", "Spec", "https://x/10", "alice", ("ai-needs-human",)
+            )
+            gh.get_pr.return_value = GitHubPR(
+                50, "[1/1] Slice 1", "body", "https://x/50", "ai/issue-10-01-slice-1", "main", False, "MERGED"
+            )
+            gh.close_issue.side_effect = GitHubError("transient 502")
+
+            with self.assertLogs("agy_runner.pipeline", level="WARNING"):
+                result = run_issue_pipeline(
+                    config=cfg,
+                    repo_cfg=repo_cfg,
+                    issue_number=10,
+                    gh=gh,
+                    agy=MagicMock(),
+                    state_store=store,
+                    resume=True,
+                )
+
+            self.assertEqual(result.status, "needs_human")
+            gh.update_issue_labels.assert_any_call(
+                "alice/app",
+                10,
+                add=["ai-needs-human"],
+                remove=["ai-in-progress"],
+            )
+
+    def test_resume_recreates_closed_unmerged_pr_pushes_over_existing_remote_branch(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            remote = tmp / "remote.git"
+            repo = tmp / "repo"
+            subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "config", "user.email", "alice@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Alice"], cwd=repo, check=True)
+            (repo / "base.txt").write_text("v1\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+            subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=repo, check=True)
+            subprocess.run(["git", "push", "-u", "origin", "main"], cwd=repo, check=True, capture_output=True)
+
+            repo_cfg = RepoConfig(repo="alice/app", local_path=repo)
+            cfg = RunnerConfig(
+                allowed_authors=("alice",),
+                repos=(repo_cfg,),
+                agy=AgyConfig(skills_dir=tmp),
+                data_dir=tmp / "data",
+                notify_macos=False,
+            )
+            store = StateStore(tmp / "state.json")
+
+            # Push an old branch for the closed PR #50 so origin/ai/issue-10-01-slice-1 already exists!
+            issue_wt = cfg.data_dir / "worktrees" / "alice__app" / "issue-10"
+            ensure_worktree(repo_root=repo, worktree_dir=issue_wt, start_ref="main")
+            checkout_branch(worktree_dir=issue_wt, branch_name="ai/issue-10-01-slice-1", base_ref="origin/main")
+            (issue_wt / "old.txt").write_text("closed pr attempt\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=issue_wt, check=True)
+            subprocess.run(["git", "commit", "-m", "old attempt"], cwd=issue_wt, check=True, capture_output=True)
+            push_branch(issue_wt, "ai/issue-10-01-slice-1")
+
+            store.save_issue(
+                IssueRunState(
+                    repo="alice/app",
+                    parent_issue=10,
+                    status="needs_human",
+                    worktree_path=str(issue_wt),
+                    tickets=[{"number": 11, "title": "Slice 1", "slug": "slice-1"}],
+                    stack=[
+                        StackEntry(11, "Slice 1", "ai/issue-10-01-slice-1", "main", 50, "https://x/50", "ready", 5),
+                    ],
+                )
+            )
+
+            gh = MagicMock()
+            gh.get_issue.return_value = GitHubIssue(
+                10, "Add exports", "Spec", "https://x/10", "alice", ("ai-needs-human",)
+            )
+            pr50_closed = GitHubPR(
+                50, "[1/1] Slice 1", "body", "https://x/50", "ai/issue-10-01-slice-1", "main", False, "CLOSED"
+            )
+            pr51_new = GitHubPR(
+                51, "[1/1] Slice 1", "body", "https://x/51", "ai/issue-10-01-slice-1", "main", True, "OPEN"
+            )
+            gh.get_pr.side_effect = lambda _repo, num: pr50_closed if num == 50 else pr51_new
+            gh.create_draft_pr.return_value = pr51_new
+
+            def fake_implement(**kwargs: object) -> AgyResult:
+                if kwargs.get("json_schema") is None:
+                    cwd = kwargs["cwd"]
+                    assert isinstance(cwd, Path)
+                    (cwd / "new.txt").write_text("recreated attempt\n", encoding="utf-8")
+                    return AgyResult("impl", None, "c1", 1.0, {})
+                return AgyResult(
+                    "r1",
+                    {"overall_score": 5, "merged_verdict": "Pass", "blocking_summary": "None", "review_markdown": "Clean"},
+                    "c2",
+                    1.0,
+                    {},
+                )
+
+            agy = MagicMock()
+            agy.run_prompt.side_effect = fake_implement
+
+            result = run_issue_pipeline(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                issue_number=10,
+                gh=gh,
+                agy=agy,
+                state_store=store,
+                resume=True,
+            )
+
+            self.assertEqual(result.status, "ready")
+            self.assertEqual([e.pr_number for e in result.stack], [51])
+            remote_content = subprocess.run(
+                ["git", "--git-dir", str(remote), "show", "ai/issue-10-01-slice-1:new.txt"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertEqual(remote_content, "recreated attempt\n")
 
 
 if __name__ == "__main__":

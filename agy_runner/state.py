@@ -14,14 +14,30 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import Any, Iterator, Literal, cast, get_args
 
 PRStatus = Literal["draft", "ready", "needs_human", "merged", "closed"]
 IssueStatus = Literal[
     "running", "ready", "needs_human", "failed", "completed", "closed"
 ]
-TERMINAL_PR_STATUSES: frozenset[str] = frozenset({"merged", "closed"})
-RECONCILABLE_ISSUE_STATUSES: frozenset[str] = frozenset({"ready", "needs_human"})
+VALID_PR_STATUSES: frozenset[str] = frozenset(get_args(PRStatus))
+VALID_ISSUE_STATUSES: frozenset[str] = frozenset(get_args(IssueStatus))
+TERMINAL_PR_STATUSES: frozenset[PRStatus] = frozenset({"merged", "closed"})
+RECONCILABLE_ISSUE_STATUSES: frozenset[IssueStatus] = frozenset({"ready", "needs_human"})
+
+
+def _parse_pr_status(value: Any) -> PRStatus:
+    raw = str(value)
+    if raw not in VALID_PR_STATUSES:
+        raise ValueError(f"Invalid PR status: {raw!r}")
+    return cast(PRStatus, raw)
+
+
+def _parse_issue_status(value: Any) -> IssueStatus:
+    raw = str(value)
+    if raw not in VALID_ISSUE_STATUSES:
+        raise ValueError(f"Invalid issue status: {raw!r}")
+    return cast(IssueStatus, raw)
 
 LOG = logging.getLogger(__name__)
 
@@ -40,7 +56,7 @@ class StackEntry:
     base_branch: str
     pr_number: int
     pr_url: str
-    status: PRStatus | str
+    status: PRStatus
     last_score: int | None = None
 
     @property
@@ -68,7 +84,7 @@ class StackEntry:
             base_branch=str(data["base_branch"]),
             pr_number=int(data["pr_number"]),
             pr_url=str(data["pr_url"]),
-            status=str(data["status"]),
+            status=_parse_pr_status(data["status"]),
             last_score=data.get("last_score"),
         )
 
@@ -79,7 +95,7 @@ class IssueRunState:
 
     repo: str
     parent_issue: int
-    status: IssueStatus | str
+    status: IssueStatus
     worktree_path: str | None = None
     tickets: list[dict[str, Any]] = field(default_factory=list)
     stack: list[StackEntry] = field(default_factory=list)
@@ -101,7 +117,7 @@ class IssueRunState:
         return cls(
             repo=str(data["repo"]),
             parent_issue=int(data["parent_issue"]),
-            status=str(data["status"]),
+            status=_parse_issue_status(data["status"]),
             worktree_path=data.get("worktree_path"),
             tickets=list(data.get("tickets") or []),
             stack=[StackEntry.from_dict(s) for s in data.get("stack", [])],
@@ -130,8 +146,14 @@ class StateStore:
         return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     @contextmanager
-    def _locked_data(self, *, write: bool = False) -> Iterator[dict[str, Any]]:
-        """Acquire thread + file lock (with stat-validated read cache) and optionally flush."""
+    def _locked_data(
+        self, *, write: bool = False, commit: list[bool] | None = None
+    ) -> Iterator[dict[str, Any]]:
+        """Acquire thread + file lock (with stat-validated read cache) and optionally flush.
+
+        When `write=True`, callers may pass a single-element `commit` flag list (e.g. `[False]`)
+        to decide dynamically whether to flush changes back to disk before releasing the lock.
+        """
         with self._thread_lock:
             if not write:
                 sig = self._stat_signature()
@@ -153,7 +175,8 @@ class StateStore:
                         self._cache_sig = self._stat_signature()
                         self._cache_data = data
                     yield data
-                    if write:
+                    should_commit = write and (commit is None or commit[0])
+                    if should_commit:
                         self._write_disk(data)
                         self._cache_sig = self._stat_signature()
                         self._cache_data = data
@@ -236,26 +259,19 @@ class StateStore:
         If the issue does not exist or `updater` returns `None`, no write occurs.
         """
         key = self._issue_key(repo, issue_number)
-        with self._thread_lock:
-            with self.lock_path.open("a+", encoding="utf-8") as lock_file:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                try:
-                    data = self._read_disk(backup_if_corrupt=True)
-                    raw = data["issues"].get(key)
-                    if raw is None:
-                        return None
-                    current = IssueRunState.from_dict(raw)
-                    updated = updater(current)
-                    if updated is None:
-                        return None
-                    updated.updated_at = _utc_now()
-                    data["issues"][key] = updated.to_dict()
-                    self._write_disk(data)
-                    self._cache_sig = self._stat_signature()
-                    self._cache_data = data
-                    return updated
-                finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        commit = [False]
+        with self._locked_data(write=True, commit=commit) as data:
+            raw = data["issues"].get(key)
+            if raw is None:
+                return None
+            current = IssueRunState.from_dict(raw)
+            updated = updater(current)
+            if updated is None:
+                return None
+            updated.updated_at = _utc_now()
+            data["issues"][key] = updated.to_dict()
+            commit[0] = True
+            return updated
 
     def list_issues(self, repo: str | None = None) -> list[IssueRunState]:
         """Return tracked issue states, optionally filtered by repository slug."""
