@@ -5,9 +5,50 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 LOG = logging.getLogger(__name__)
+_REPO_LOCKS: dict[Path, threading.Lock] = {}
+_REPO_LOCKS_GUARD = threading.Lock()
+
+
+def _git_common_dir(path: Path) -> Path:
+    """Resolve the shared `.git` common directory for both main checkouts and worktrees."""
+    resolved = path.resolve()
+    dot_git = resolved / ".git"
+    if dot_git.is_dir():
+        return dot_git.resolve()
+    if dot_git.is_file():
+        try:
+            first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+            if first_line.startswith("gitdir:"):
+                raw_gitdir = first_line.split(":", 1)[1].strip()
+                gitdir = Path(raw_gitdir)
+                if not gitdir.is_absolute():
+                    gitdir = (resolved / gitdir).resolve()
+                commondir_file = gitdir / "commondir"
+                if commondir_file.is_file():
+                    raw_common = commondir_file.read_text(encoding="utf-8").strip()
+                    common = Path(raw_common)
+                    if not common.is_absolute():
+                        common = (gitdir / common).resolve()
+                    return common.resolve()
+                return gitdir.resolve()
+        except (OSError, IndexError):
+            pass
+    return resolved
+
+
+def _repo_lock(path: Path) -> threading.Lock:
+    """Return a per-repository lock shared across the main checkout and all its worktrees."""
+    key = _git_common_dir(path)
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[key] = lock
+        return lock
 
 
 class GitError(RuntimeError):
@@ -41,18 +82,18 @@ def ensure_worktree(
     start_ref: str,
 ) -> Path:
     """Create or refresh an isolated git worktree without touching main checkout."""
-    run_git(["fetch", "origin", "--prune"], cwd=repo_root)
-    worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+    with _repo_lock(repo_root):
+        run_git(["fetch", "origin", "--prune"], cwd=repo_root)
+        worktree_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    if worktree_dir.exists() and (worktree_dir / ".git").exists():
-        run_git(["fetch", "origin", "--prune"], cwd=worktree_dir)
+        if worktree_dir.exists() and (worktree_dir / ".git").exists():
+            return worktree_dir
+
+        run_git(
+            ["worktree", "add", "--detach", str(worktree_dir), f"origin/{start_ref}"],
+            cwd=repo_root,
+        )
         return worktree_dir
-
-    run_git(
-        ["worktree", "add", "--detach", str(worktree_dir), f"origin/{start_ref}"],
-        cwd=repo_root,
-    )
-    return worktree_dir
 
 
 def checkout_branch(
@@ -66,10 +107,19 @@ def checkout_branch(
 
 
 def checkout_existing_remote_branch(
-    *, worktree_dir: Path, branch_name: str
+    *, worktree_dir: Path, branch_name: str, detach: bool = False
 ) -> None:
-    """Fetch and check out an existing remote branch cleanly."""
-    run_git(["fetch", "origin", branch_name], cwd=worktree_dir)
+    """Fetch and check out an existing remote branch cleanly.
+
+    Use `detach=True` for secondary worktrees (e.g. PR Q&A / review) so checking
+    out a branch never collides with a local branch already checked out in
+    another worktree.
+    """
+    with _repo_lock(worktree_dir):
+        run_git(["fetch", "origin", branch_name], cwd=worktree_dir)
+    if detach:
+        run_git(["checkout", "--detach", f"origin/{branch_name}"], cwd=worktree_dir)
+        return
     run_git(
         ["checkout", "-B", branch_name, f"origin/{branch_name}"],
         cwd=worktree_dir,
@@ -89,19 +139,25 @@ def has_uncommitted_changes(worktree_dir: Path) -> bool:
 def push_branch(
     worktree_dir: Path, branch_name: str, *, force_with_lease: bool = False
 ) -> None:
-    args = ["push", "-u", "origin", branch_name]
+    """Push current HEAD (attached or detached) to `origin/<branch_name>`."""
+    args = ["push", "origin", f"HEAD:refs/heads/{branch_name}"]
     if force_with_lease:
-        args.insert(1, "--force-with-lease")
-    run_git(args, cwd=worktree_dir)
+        args.insert(
+            1,
+            f"--force-with-lease=refs/heads/{branch_name}:origin/{branch_name}",
+        )
+    with _repo_lock(worktree_dir):
+        run_git(args, cwd=worktree_dir)
 
 
 def restack_branch(
     *, worktree_dir: Path, branch_name: str, onto_branch: str
 ) -> bool:
     """Rebase `branch_name` onto updated `onto_branch`. Returns False on conflict."""
-    run_git(["fetch", "origin"], cwd=worktree_dir)
+    with _repo_lock(worktree_dir):
+        run_git(["fetch", "origin"], cwd=worktree_dir)
     checkout_existing_remote_branch(
-        worktree_dir=worktree_dir, branch_name=branch_name
+        worktree_dir=worktree_dir, branch_name=branch_name, detach=True
     )
     proc = subprocess.run(
         ["git", "rebase", f"origin/{onto_branch}"],
@@ -126,9 +182,10 @@ def restack_branch(
 
 
 def remove_worktree(repo_root: Path, worktree_dir: Path) -> None:
-    if worktree_dir.exists():
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", str(worktree_dir)],
-            cwd=str(repo_root),
-            check=False,
-        )
+    with _repo_lock(repo_root):
+        if worktree_dir.exists():
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(worktree_dir)],
+                cwd=str(repo_root),
+                check=False,
+            )

@@ -50,6 +50,7 @@ class RunnerConfig:
     agy: AgyConfig = field(default_factory=AgyConfig)
     data_dir: Path = DEFAULT_DATA_DIR
     poll_interval_seconds: int = 60
+    max_concurrent_issues: int = 1  # capped at 3; at most 1 active issue per repo
     max_review_rounds: int = 3
     min_passing_severity_score: int = 4  # 1=Critical .. 5=Minimal; >=4 passes
     notify_macos: bool = True
@@ -141,6 +142,10 @@ def load_config(path: Path | None = None) -> RunnerConfig:
     if poll_interval < 15:
         raise ValueError("`poll_interval_seconds` must be at least 15 seconds.")
 
+    max_concurrent = int(raw.get("max_concurrent_issues", 1))
+    if not 1 <= max_concurrent <= 3:
+        raise ValueError("`max_concurrent_issues` must be between 1 and 3.")
+
     return RunnerConfig(
         allowed_authors=allowed_authors,
         repos=tuple(repos),
@@ -149,6 +154,7 @@ def load_config(path: Path | None = None) -> RunnerConfig:
         if "data_dir" in raw
         else DEFAULT_DATA_DIR,
         poll_interval_seconds=poll_interval,
+        max_concurrent_issues=max_concurrent,
         max_review_rounds=max_rounds,
         min_passing_severity_score=min_score,
         notify_macos=bool(raw.get("notify_macos", True)),
