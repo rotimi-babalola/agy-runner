@@ -151,6 +151,43 @@ def _worktree_path(config: RunnerConfig, repo_cfg: RepoConfig, issue_num: int) -
     return config.data_dir / "worktrees" / repo_dir / f"issue-{issue_num}"
 
 
+def _prepare_pr_worktree(
+    *,
+    config: RunnerConfig,
+    repo_cfg: RepoConfig,
+    pr: GitHubPR,
+    state_store: StateStore,
+) -> tuple[Path, tuple[IssueRunState, int] | None, int | None, int | None]:
+    """Prepare an isolated detached-HEAD `pr-<N>` worktree and resolve stack metadata.
+
+    PR operations always use their own `pr-<N>` worktree checked out in detached
+    HEAD so they never collide with an `issue-<N>` worktree or a sibling PR chat.
+    """
+    stack_lookup = state_store.find_stack_for_pr(repo_cfg.repo, pr.number)
+    parent_num: int | None = None
+    sub_num: int | None = None
+    if stack_lookup is not None:
+        issue_state, stack_idx = stack_lookup
+        parent_num = issue_state.parent_issue
+        sub_num = issue_state.stack[stack_idx].sub_issue_number
+
+    worktree_dir = (
+        config.data_dir
+        / "worktrees"
+        / repo_cfg.repo.replace("/", "__")
+        / f"pr-{pr.number}"
+    )
+    ensure_worktree(
+        repo_root=repo_cfg.local_path,
+        worktree_dir=worktree_dir,
+        start_ref=repo_cfg.default_branch,
+    )
+    checkout_existing_remote_branch(
+        worktree_dir=worktree_dir, branch_name=pr.head_ref, detach=True
+    )
+    return worktree_dir, stack_lookup, parent_num, sub_num
+
+
 def _ensure_committed(worktree_dir: Path, fallback_message: str) -> None:
     """Commit any leftover working tree edits if the agent forgot the final commit."""
     if has_uncommitted_changes(worktree_dir):
@@ -265,32 +302,11 @@ def run_pr_review_only(
 ) -> tuple[bool, int]:
     """Run the fresh-window review/fix loop on an already-open PR."""
     pr = gh.get_pr(repo_cfg.repo, pr_number)
-    stack_lookup = state_store.find_stack_for_pr(repo_cfg.repo, pr.number)
-    parent_num: int | None = None
-    sub_num: int | None = None
-    worktree_dir = (
-        config.data_dir
-        / "worktrees"
-        / repo_cfg.repo.replace("/", "__")
-        / f"pr-{pr.number}"
-    )
-
-    if stack_lookup is not None:
-        issue_state, stack_idx = stack_lookup
-        parent_num = issue_state.parent_issue
-        sub_num = issue_state.stack[stack_idx].sub_issue_number
-        # Always keep a separate `pr-<N>` worktree when the issue build is active
-        # so PR Q&A never collides with an in-progress branch checkout.
-        if issue_state.worktree_path and issue_state.status != "running":
-            worktree_dir = Path(issue_state.worktree_path)
-
-    ensure_worktree(
-        repo_root=repo_cfg.local_path,
-        worktree_dir=worktree_dir,
-        start_ref=repo_cfg.default_branch,
-    )
-    checkout_existing_remote_branch(
-        worktree_dir=worktree_dir, branch_name=pr.head_ref
+    worktree_dir, _stack_lookup, parent_num, sub_num = _prepare_pr_worktree(
+        config=config,
+        repo_cfg=repo_cfg,
+        pr=pr,
+        state_store=state_store,
     )
     passed, score = review_and_fix_pr(
         config=config,
@@ -756,32 +772,11 @@ def handle_pr_comment(
         LOG.info("[dry-run] Would answer comment: %s", comment.body[:120])
         return
 
-    stack_lookup = state_store.find_stack_for_pr(repo_cfg.repo, pr.number)
-    parent_num: int | None = None
-    sub_num: int | None = None
-    worktree_dir = (
-        config.data_dir
-        / "worktrees"
-        / repo_cfg.repo.replace("/", "__")
-        / f"pr-{pr.number}"
-    )
-
-    if stack_lookup is not None:
-        issue_state, stack_idx = stack_lookup
-        parent_num = issue_state.parent_issue
-        sub_num = issue_state.stack[stack_idx].sub_issue_number
-        # Always keep a separate `pr-<N>` worktree when the issue build is active
-        # so PR Q&A never collides with an in-progress branch checkout.
-        if issue_state.worktree_path and issue_state.status != "running":
-            worktree_dir = Path(issue_state.worktree_path)
-
-    ensure_worktree(
-        repo_root=repo_cfg.local_path,
-        worktree_dir=worktree_dir,
-        start_ref=repo_cfg.default_branch,
-    )
-    checkout_existing_remote_branch(
-        worktree_dir=worktree_dir, branch_name=pr.head_ref
+    worktree_dir, stack_lookup, parent_num, sub_num = _prepare_pr_worktree(
+        config=config,
+        repo_cfg=repo_cfg,
+        pr=pr,
+        state_store=state_store,
     )
 
     # Mark handled before running to avoid duplicate replies on slow turns.
@@ -803,33 +798,47 @@ def handle_pr_comment(
     reply_md = str(data.get("reply_markdown") or res.response)
 
     restack_notes: list[str] = []
+    pushed_edits = False
     if action == "edited":
-        _ensure_committed(
-            worktree_dir,
-            str(data.get("commit_summary") or f"chore: follow-up on PR #{pr.number}"),
+        # Re-read stack status to avoid pushing/restacking over a live issue build.
+        active_stack = (
+            state_store.get_issue(repo_cfg.repo, stack_lookup[0].parent_issue)
+            if stack_lookup is not None
+            else None
         )
-        push_branch(worktree_dir, pr.head_ref)
+        if active_stack is not None and active_stack.status == "running":
+            restack_notes.append(
+                f"- Skipped pushing edits while issue #{active_stack.parent_issue} is still running; "
+                f"re-run `{repo_cfg.pr_chat_trigger}` once the stack finishes."
+            )
+        else:
+            _ensure_committed(
+                worktree_dir,
+                str(data.get("commit_summary") or f"chore: follow-up on PR #{pr.number}"),
+            )
+            push_branch(worktree_dir, pr.head_ref)
+            pushed_edits = True
 
-        # If this PR sits inside a tracked stack, rebase downstream PRs automatically.
-        if stack_lookup is not None:
-            issue_state, stack_idx = stack_lookup
-            prev_branch = pr.head_ref
-            for downstream in issue_state.stack[stack_idx + 1 :]:
-                ok = restack_branch(
-                    worktree_dir=worktree_dir,
-                    branch_name=downstream.branch,
-                    onto_branch=prev_branch,
-                )
-                if ok:
-                    restack_notes.append(
-                        f"- Restacked PR #{downstream.pr_number} (`{downstream.branch}`) cleanly onto `{prev_branch}`."
+            # If this PR sits inside a tracked stack, rebase downstream PRs automatically.
+            if stack_lookup is not None:
+                issue_state, stack_idx = stack_lookup
+                prev_branch = pr.head_ref
+                for downstream in issue_state.stack[stack_idx + 1 :]:
+                    ok = restack_branch(
+                        worktree_dir=worktree_dir,
+                        branch_name=downstream.branch,
+                        onto_branch=prev_branch,
                     )
-                    prev_branch = downstream.branch
-                else:
-                    restack_notes.append(
-                        f"- **Rebase conflict** restacking PR #{downstream.pr_number} (`{downstream.branch}`) onto `{prev_branch}` — please resolve manually."
-                    )
-                    break
+                    if ok:
+                        restack_notes.append(
+                            f"- Restacked PR #{downstream.pr_number} (`{downstream.branch}`) cleanly onto `{prev_branch}`."
+                        )
+                        prev_branch = downstream.branch
+                    else:
+                        restack_notes.append(
+                            f"- **Rebase conflict** restacking PR #{downstream.pr_number} (`{downstream.branch}`) onto `{prev_branch}` — please resolve manually."
+                        )
+                        break
 
     footer = ""
     if restack_notes:
@@ -847,5 +856,5 @@ def handle_pr_comment(
     if config.notify_macos:
         notify_macos(
             f"agy-runner: Replied on {repo_cfg.repo} PR #{pr.number}",
-            "Changes pushed." if action == "edited" else "Answered your question.",
+            "Changes pushed." if pushed_edits else "Answered your question.",
         )

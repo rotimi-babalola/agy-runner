@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import fcntl
 import json
+import logging
 import os
+import shutil
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -12,6 +14,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+LOG = logging.getLogger(__name__)
 
 
 def _utc_now() -> str:
@@ -100,34 +104,85 @@ class StateStore:
         self.state_path = state_path
         self.lock_path = state_path.with_suffix(state_path.suffix + ".lock")
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self._thread_lock = threading.RLock()
+        # Non-reentrant Lock matches POSIX flock(2) semantics (each open() creates
+        # an independent open file description, so re-entry would self-deadlock).
+        self._thread_lock = threading.Lock()
+        self._cache_sig: tuple[int, int, int] | None = None
+        self._cache_data: dict[str, Any] | None = None
+
+    def _stat_signature(self) -> tuple[int, int, int] | None:
+        try:
+            st = self.state_path.stat()
+        except FileNotFoundError:
+            return None
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
 
     @contextmanager
     def _locked_data(self, *, write: bool = False) -> Iterator[dict[str, Any]]:
-        """Acquire both thread and advisory file lock, read fresh state, and optionally flush."""
+        """Acquire thread + file lock (with stat-validated read cache) and optionally flush."""
         with self._thread_lock:
+            if not write:
+                sig = self._stat_signature()
+                if sig is None:
+                    self._cache_sig = None
+                    self._cache_data = None
+                    yield {"issues": {}, "handled_comments": {}}
+                    return
+                if sig == self._cache_sig and self._cache_data is not None:
+                    yield self._cache_data
+                    return
+
             with self.lock_path.open("a+", encoding="utf-8") as lock_file:
                 lock_mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
                 fcntl.flock(lock_file.fileno(), lock_mode)
                 try:
-                    data = self._read_disk()
+                    data = self._read_disk(backup_if_corrupt=write)
+                    if not write:
+                        self._cache_sig = self._stat_signature()
+                        self._cache_data = data
                     yield data
                     if write:
                         self._write_disk(data)
+                        self._cache_sig = self._stat_signature()
+                        self._cache_data = data
                 finally:
                     fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
-    def _read_disk(self) -> dict[str, Any]:
+    def _read_disk(self, *, backup_if_corrupt: bool = False) -> dict[str, Any]:
         if not self.state_path.exists():
             return {"issues": {}, "handled_comments": {}}
         try:
             loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
             if not isinstance(loaded, dict):
-                return {"issues": {}, "handled_comments": {}}
+                raise ValueError("State JSON root is not an object")
             loaded.setdefault("issues", {})
             loaded.setdefault("handled_comments", {})
             return loaded
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError) as exc:
+            if backup_if_corrupt:
+                backup_path = self.state_path.with_suffix(
+                    self.state_path.suffix + ".corrupt"
+                )
+                try:
+                    shutil.copy2(self.state_path, backup_path)
+                    LOG.warning(
+                        "State file %s was corrupt (%s); backed up to %s before resetting.",
+                        self.state_path,
+                        exc,
+                        backup_path,
+                    )
+                except OSError:
+                    LOG.warning(
+                        "State file %s was corrupt (%s); failed to write backup.",
+                        self.state_path,
+                        exc,
+                    )
+            else:
+                LOG.warning(
+                    "State file %s was corrupt (%s); returning empty state.",
+                    self.state_path,
+                    exc,
+                )
             return {"issues": {}, "handled_comments": {}}
 
     def _write_disk(self, data: dict[str, Any]) -> None:

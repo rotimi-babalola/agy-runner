@@ -6,6 +6,7 @@ import logging
 import signal
 import threading
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 
 from .agy import AgyClient
@@ -21,6 +22,68 @@ from .state import StateStore
 
 LOG = logging.getLogger(__name__)
 MAX_PR_CHAT_WORKERS = 2
+
+
+class _KeyedPool:
+    """Thread pool enforcing at most one in-flight task per logical key."""
+
+    def __init__(
+        self,
+        *,
+        max_workers: int,
+        thread_name_prefix: str,
+        max_active: int | None = None,
+    ) -> None:
+        self._max_active = max_active
+        self._lock = threading.Lock()
+        self._active: dict[str, Future[None]] = {}
+        self._pool = ThreadPoolExecutor(
+            max_workers=max_workers,
+            thread_name_prefix=thread_name_prefix,
+        )
+
+    def is_active(self, key: str) -> bool:
+        with self._lock:
+            return key in self._active
+
+    def has_capacity(self) -> bool:
+        with self._lock:
+            return self._max_active is None or len(self._active) < self._max_active
+
+    def active_count(self) -> int:
+        with self._lock:
+            return len(self._active)
+
+    def try_submit(self, key: str, fn: Callable[[], None]) -> int | None:
+        """Submit `fn` if `key` is idle and capacity permits; return new active count."""
+        def _wrapped() -> None:
+            try:
+                fn()
+            finally:
+                with self._lock:
+                    self._active.pop(key, None)
+
+        with self._lock:
+            if key in self._active:
+                return None
+            if self._max_active is not None and len(self._active) >= self._max_active:
+                return None
+            fut = self._pool.submit(_wrapped)
+            self._active[key] = fut
+            return len(self._active)
+
+    def wait_all(self) -> None:
+        with self._lock:
+            pending = list(self._active.values())
+        for fut in pending:
+            try:
+                fut.result()
+            except Exception:
+                # Worker callables already log exceptions.
+                pass
+
+    def shutdown(self) -> None:
+        self._pool.shutdown(wait=True)
 
 
 class ParallelWatcher:
@@ -41,64 +104,58 @@ class ParallelWatcher:
         self.state_store = state_store
         self.dry_run = dry_run
 
-        self._lock = threading.Lock()
-        self._active_repos: set[str] = set()
-        self._active_prs: set[str] = set()
-        self._in_flight_comments: set[str] = set()
-        self._issue_futures: set[Future[None]] = set()
-        self._chat_futures: set[Future[None]] = set()
-
-        self._issue_pool = ThreadPoolExecutor(
+        self._repo_cursor = 0
+        self._issues = _KeyedPool(
             max_workers=config.max_concurrent_issues,
             thread_name_prefix="agy-issue",
+            max_active=config.max_concurrent_issues,
         )
-        self._chat_pool = ThreadPoolExecutor(
+        self._chats = _KeyedPool(
             max_workers=MAX_PR_CHAT_WORKERS,
             thread_name_prefix="agy-chat",
         )
 
     def poll_tick(self) -> None:
         """Run one non-blocking poll pass across PR comments and labeled issues."""
-        self._prune_done_futures()
-
         # 1. Dispatch PR Q&A comments first on their own pool so they never wait behind builds
         for repo_cfg in self.config.repos:
             self._dispatch_pr_comments(repo_cfg)
 
-        # 2. Dispatch labeled issues across idle repos up to `max_concurrent_issues`
-        for repo_cfg in self.config.repos:
-            with self._lock:
-                if len(self._active_repos) >= self.config.max_concurrent_issues:
-                    break
-                if repo_cfg.repo.lower() in self._active_repos:
-                    continue
+        # 2. Dispatch labeled issues across idle repos in round-robin order
+        repos = self.config.repos
+        if not repos:
+            return
+        start = self._repo_cursor % len(repos)
+        ordered_repos = repos[start:] + repos[:start]
+        self._repo_cursor = (start + 1) % len(repos)
+
+        for repo_cfg in ordered_repos:
+            if not self._issues.has_capacity():
+                break
+            if self._issues.is_active(repo_cfg.repo.lower()):
+                continue
             self._dispatch_next_issue(repo_cfg)
 
     def wait_all(self) -> None:
         """Wait for all currently dispatched issue and PR-chat tasks to finish."""
-        with self._lock:
-            pending = list(self._issue_futures | self._chat_futures)
-        for fut in pending:
-            try:
-                fut.result()
-            except Exception:
-                # Worker wrappers already log exceptions.
-                pass
-        self._prune_done_futures()
+        self._issues.wait_all()
+        self._chats.wait_all()
 
     def shutdown(self) -> None:
         """Wait for in-flight workers and close thread pools cleanly."""
-        with self._lock:
-            active_count = len(self._active_repos) + len(self._active_prs)
+        active_count = self._issues.active_count() + self._chats.active_count()
         if active_count:
             LOG.info("Waiting for %d active worker(s) to finish cleanly...", active_count)
-        self._issue_pool.shutdown(wait=True)
-        self._chat_pool.shutdown(wait=True)
+        self._issues.shutdown()
+        self._chats.shutdown()
 
-    def _prune_done_futures(self) -> None:
-        with self._lock:
-            self._issue_futures = {f for f in self._issue_futures if not f.done()}
-            self._chat_futures = {f for f in self._chat_futures if not f.done()}
+    def _chat_slot_key(self, repo: str, pr_number: int) -> str:
+        """Serialize PR chats per tracked stack so restacking sibling PRs never races."""
+        stack_lookup = self.state_store.find_stack_for_pr(repo, pr_number)
+        if stack_lookup is not None:
+            issue_state, _ = stack_lookup
+            return f"{repo.lower()}#stack-{issue_state.parent_issue}"
+        return f"{repo.lower()}#pr-{pr_number}"
 
     def _dispatch_pr_comments(self, repo_cfg: RepoConfig) -> None:
         try:
@@ -107,11 +164,11 @@ class ParallelWatcher:
             LOG.exception("Failed listing PRs for %s", repo_cfg.repo)
             return
 
+        grouped: dict[str, list[tuple[GitHubPR, list[GitHubComment]]]] = {}
         for pr in prs:
-            pr_key = f"{repo_cfg.repo.lower()}#{pr.number}"
-            with self._lock:
-                if pr_key in self._active_prs:
-                    continue
+            chat_key = self._chat_slot_key(repo_cfg.repo, pr.number)
+            if self._chats.is_active(chat_key):
+                continue
 
             try:
                 comments = self.gh.list_pr_comments(repo_cfg.repo, pr.number)
@@ -121,74 +178,50 @@ class ParallelWatcher:
                 )
                 continue
 
-            next_comment: GitHubComment | None = None
-            for comment in comments:
-                comment_key = f"{repo_cfg.repo.lower()}:{comment.id}"
-                if BOT_MARKER in comment.body:
-                    continue
-                if not self.config.is_author_allowed(comment.author):
-                    continue
-                if not matches_chat_trigger(comment.body, repo_cfg.pr_chat_trigger):
-                    continue
-                if self.state_store.is_comment_handled(repo_cfg.repo, comment.id):
-                    continue
-                with self._lock:
-                    if comment_key in self._in_flight_comments:
-                        continue
-                next_comment = comment
-                break
+            pending_comments = [
+                comment
+                for comment in comments
+                if BOT_MARKER not in comment.body
+                and self.config.is_author_allowed(comment.author)
+                and matches_chat_trigger(comment.body, repo_cfg.pr_chat_trigger)
+                and not self.state_store.is_comment_handled(repo_cfg.repo, comment.id)
+            ]
+            if pending_comments:
+                grouped.setdefault(chat_key, []).append((pr, pending_comments))
 
-            if next_comment is None:
-                continue
-
-            comment_key = f"{repo_cfg.repo.lower()}:{next_comment.id}"
-            with self._lock:
-                if pr_key in self._active_prs or comment_key in self._in_flight_comments:
-                    continue
-                self._active_prs.add(pr_key)
-                self._in_flight_comments.add(comment_key)
-
-            fut = self._chat_pool.submit(
-                self._run_chat_worker,
-                repo_cfg,
-                pr,
-                next_comment,
-                pr_key,
-                comment_key,
+        for chat_key, pr_batches in grouped.items():
+            self._chats.try_submit(
+                chat_key,
+                lambda rc=repo_cfg, batches=pr_batches: self._run_chat_worker(
+                    rc, batches
+                ),
             )
-            with self._lock:
-                self._chat_futures.add(fut)
 
     def _run_chat_worker(
         self,
         repo_cfg: RepoConfig,
-        pr: GitHubPR,
-        comment: GitHubComment,
-        pr_key: str,
-        comment_key: str,
+        pr_batches: list[tuple[GitHubPR, list[GitHubComment]]],
     ) -> None:
-        try:
-            handle_pr_comment(
-                config=self.config,
-                repo_cfg=repo_cfg,
-                pr=pr,
-                comment=comment,
-                gh=self.gh,
-                agy=self.agy,
-                state_store=self.state_store,
-                dry_run=self.dry_run,
-            )
-        except Exception:
-            LOG.exception(
-                "Failed handling PR comment %s on %s PR #%s",
-                comment.id,
-                repo_cfg.repo,
-                pr.number,
-            )
-        finally:
-            with self._lock:
-                self._active_prs.discard(pr_key)
-                self._in_flight_comments.discard(comment_key)
+        for pr, comments in pr_batches:
+            for comment in comments:
+                try:
+                    handle_pr_comment(
+                        config=self.config,
+                        repo_cfg=repo_cfg,
+                        pr=pr,
+                        comment=comment,
+                        gh=self.gh,
+                        agy=self.agy,
+                        state_store=self.state_store,
+                        dry_run=self.dry_run,
+                    )
+                except Exception:
+                    LOG.exception(
+                        "Failed handling PR comment %s on %s PR #%s",
+                        comment.id,
+                        repo_cfg.repo,
+                        pr.number,
+                    )
 
     def _dispatch_next_issue(self, repo_cfg: RepoConfig) -> None:
         try:
@@ -220,34 +253,22 @@ class ParallelWatcher:
                 )
                 continue
 
-            with self._lock:
-                if (
-                    repo_key in self._active_repos
-                    or len(self._active_repos) >= self.config.max_concurrent_issues
-                ):
-                    return
-                self._active_repos.add(repo_key)
-
+            active_slots = self._issues.try_submit(
+                repo_key,
+                lambda rc=repo_cfg, num=issue.number: self._run_issue_worker(rc, num),
+            )
+            if active_slots is None:
+                return
             LOG.info(
                 "Dispatching %s#%s (%d/%d concurrent repo slots active)",
                 repo_cfg.repo,
                 issue.number,
-                len(self._active_repos),
+                active_slots,
                 self.config.max_concurrent_issues,
             )
-            fut = self._issue_pool.submit(
-                self._run_issue_worker,
-                repo_cfg,
-                issue.number,
-                repo_key,
-            )
-            with self._lock:
-                self._issue_futures.add(fut)
             return
 
-    def _run_issue_worker(
-        self, repo_cfg: RepoConfig, issue_number: int, repo_key: str
-    ) -> None:
+    def _run_issue_worker(self, repo_cfg: RepoConfig, issue_number: int) -> None:
         try:
             run_issue_pipeline(
                 config=self.config,
@@ -261,9 +282,6 @@ class ParallelWatcher:
         except Exception:
             # Error already logged & reported on GitHub inside run_issue_pipeline.
             pass
-        finally:
-            with self._lock:
-                self._active_repos.discard(repo_key)
 
 
 def poll_once(
@@ -298,12 +316,12 @@ def watch_forever(
     dry_run: bool = False,
 ) -> None:
     """Continuously poll GitHub until SIGINT/SIGTERM."""
-    stop = False
+    stop_signal: int | None = None
 
     def _handle_signal(signum: int, _frame: object) -> None:
-        nonlocal stop
-        LOG.info("Received signal %s; shutting down after active tasks finish...", signum)
-        stop = True
+        nonlocal stop_signal
+        # Keep signal handler async-signal-safe (never acquire logging locks here).
+        stop_signal = signum
 
     signal.signal(signal.SIGINT, _handle_signal)
     signal.signal(signal.SIGTERM, _handle_signal)
@@ -326,12 +344,16 @@ def watch_forever(
         dry_run=dry_run,
     )
     try:
-        while not stop:
+        while stop_signal is None:
             watcher.poll_tick()
             for _ in range(config.poll_interval_seconds):
-                if stop:
+                if stop_signal is not None:
                     break
                 time.sleep(1)
+        LOG.info(
+            "Received signal %s; shutting down after active tasks finish...",
+            stop_signal,
+        )
     finally:
         watcher.shutdown()
 
