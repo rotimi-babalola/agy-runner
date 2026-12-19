@@ -8,22 +8,20 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any, TypeVar
 
 from .agy import AgyClient
 from .config import RepoConfig, RunnerConfig
 from .github import GitHubClient, GitHubComment, GitHubError, GitHubPR
-from .pipeline import (
-    BOT_MARKER,
-    handle_pr_comment,
-    matches_chat_trigger,
-    run_issue_pipeline,
-)
-from .stack import reconcile_merged_stacks
+from .pipeline import run_issue_pipeline
+from .pr_chat import handle_pr_comment, matches_chat_trigger
+from .stack import BOT_MARKER, reconcile_merged_stacks
 from .state import StateStore
 
 LOG = logging.getLogger(__name__)
 MAX_PR_CHAT_WORKERS = 2
 MAX_RECONCILE_WORKERS = 2
+_T = TypeVar("_T")
 
 
 class _KeyedPool:
@@ -38,7 +36,7 @@ class _KeyedPool:
     ) -> None:
         self._max_active = max_active
         self._lock = threading.Lock()
-        self._active: dict[str, Future[None]] = {}
+        self._active: dict[str, tuple[Future[None], Any]] = {}
         self._pool = ThreadPoolExecutor(
             max_workers=max_workers,
             thread_name_prefix=thread_name_prefix,
@@ -56,11 +54,13 @@ class _KeyedPool:
         with self._lock:
             return len(self._active)
 
-    def active_keys(self) -> set[str]:
+    def active_meta(self) -> list[Any]:
         with self._lock:
-            return set(self._active.keys())
+            return [meta for _fut, meta in self._active.values() if meta is not None]
 
-    def try_submit(self, key: str, fn: Callable[[], None]) -> int | None:
+    def try_submit(
+        self, key: str, fn: Callable[[], None], *, meta: Any = None
+    ) -> int | None:
         """Submit `fn` if `key` is idle and capacity permits; return new active count."""
         def _wrapped() -> None:
             try:
@@ -75,12 +75,12 @@ class _KeyedPool:
             if self._max_active is not None and len(self._active) >= self._max_active:
                 return None
             fut = self._pool.submit(_wrapped)
-            self._active[key] = fut
+            self._active[key] = (fut, meta)
             return len(self._active)
 
     def wait_all(self) -> None:
         with self._lock:
-            pending = list(self._active.values())
+            pending = [fut for fut, _meta in self._active.values()]
         for fut in pending:
             try:
                 fut.result()
@@ -111,8 +111,6 @@ class ParallelWatcher:
         self.dry_run = dry_run
 
         self._repo_cursor = 0
-        self._active_issues_lock = threading.Lock()
-        self._active_issue_by_repo: dict[str, int] = {}
         self._issues = _KeyedPool(
             max_workers=config.max_concurrent_issues,
             thread_name_prefix="agy-issue",
@@ -181,62 +179,60 @@ class ParallelWatcher:
 
     def _busy_parent_issues(self, repo: str) -> set[int]:
         """Return parent issue numbers currently active in PR chat or issue workers."""
-        busy: set[int] = set()
-        stack_prefix = f"{repo.lower()}#stack-"
-        for key in self._chats.active_keys():
-            if key.startswith(stack_prefix):
-                try:
-                    busy.add(int(key.removeprefix(stack_prefix)))
-                except ValueError:
-                    pass
-        with self._active_issues_lock:
-            active_num = self._active_issue_by_repo.get(repo.lower())
-            if active_num is not None:
-                busy.add(active_num)
-        return busy
+        repo_lower = repo.lower()
+        return {
+            issue_num
+            for entry_repo, issue_num in (
+                *self._chats.active_meta(),
+                *self._issues.active_meta(),
+            )
+            if entry_repo == repo_lower
+        }
 
-    def _chat_slot_key(self, repo: str, pr_number: int) -> str:
-        """Serialize PR chats per tracked stack so restacking sibling PRs never races."""
+    def _chat_slot(
+        self, repo: str, pr_number: int
+    ) -> tuple[str, tuple[str, int] | None]:
+        """Return (slot_key, busy_issue_tag) to serialize PR chats per tracked stack."""
+        repo_lower = repo.lower()
         stack_lookup = self.state_store.find_stack_for_pr(repo, pr_number)
         if stack_lookup is not None:
             issue_state, _ = stack_lookup
-            return f"{repo.lower()}#stack-{issue_state.parent_issue}"
-        return f"{repo.lower()}#pr-{pr_number}"
-
-    def _dispatch_pr_comments(self, repo_cfg: RepoConfig) -> set[int] | None:
-        try:
-            prs = self.gh.list_open_prs_by_label(repo_cfg.repo, repo_cfg.pr_label)
-        except GitHubError as exc:
-            LOG.warning(
-                "Skipped PR poll for %s (will retry next tick): %s",
-                repo_cfg.repo,
-                exc,
+            return (
+                f"{repo_lower}#stack-{issue_state.parent_issue}",
+                (repo_lower, issue_state.parent_issue),
             )
+        return f"{repo_lower}#pr-{pr_number}", None
+
+    def _poll_github(self, label: str, fn: Callable[[], _T]) -> _T | None:
+        """Run a GitHub poll call, logging concise warnings for `GitHubError`."""
+        try:
+            return fn()
+        except GitHubError as exc:
+            LOG.warning("Skipped %s (will retry next tick): %s", label, exc)
             return None
         except Exception:
-            LOG.exception("Failed listing PRs for %s", repo_cfg.repo)
+            LOG.exception("Failed %s", label)
             return None
 
-        grouped: dict[str, list[tuple[GitHubPR, list[GitHubComment]]]] = {}
+    def _dispatch_pr_comments(self, repo_cfg: RepoConfig) -> set[int] | None:
+        prs = self._poll_github(
+            f"PR poll for {repo_cfg.repo}",
+            lambda: self.gh.list_open_prs_by_label(repo_cfg.repo, repo_cfg.pr_label),
+        )
+        if prs is None:
+            return None
+
+        grouped: dict[str, tuple[tuple[str, int] | None, list[tuple[GitHubPR, list[GitHubComment]]]]] = {}
         for pr in prs:
-            chat_key = self._chat_slot_key(repo_cfg.repo, pr.number)
+            chat_key, busy_meta = self._chat_slot(repo_cfg.repo, pr.number)
             if self._chats.is_active(chat_key):
                 continue
 
-            try:
-                comments = self.gh.list_pr_comments(repo_cfg.repo, pr.number)
-            except GitHubError as exc:
-                LOG.warning(
-                    "Skipped comment poll for %s PR #%s (will retry next tick): %s",
-                    repo_cfg.repo,
-                    pr.number,
-                    exc,
-                )
-                continue
-            except Exception:
-                LOG.exception(
-                    "Failed listing comments for %s PR #%s", repo_cfg.repo, pr.number
-                )
+            comments = self._poll_github(
+                f"comment poll for {repo_cfg.repo} PR #{pr.number}",
+                lambda num=pr.number: self.gh.list_pr_comments(repo_cfg.repo, num),
+            )
+            if comments is None:
                 continue
 
             pending_comments = [
@@ -248,14 +244,16 @@ class ParallelWatcher:
                 and not self.state_store.is_comment_handled(repo_cfg.repo, comment.id)
             ]
             if pending_comments:
-                grouped.setdefault(chat_key, []).append((pr, pending_comments))
+                _meta, batches = grouped.setdefault(chat_key, (busy_meta, []))
+                batches.append((pr, pending_comments))
 
-        for chat_key, pr_batches in grouped.items():
+        for chat_key, (busy_meta, pr_batches) in grouped.items():
             self._chats.try_submit(
                 chat_key,
                 lambda rc=repo_cfg, batches=pr_batches: self._run_chat_worker(
                     rc, batches
                 ),
+                meta=busy_meta,
             )
         return {pr.number for pr in prs}
 
@@ -305,17 +303,11 @@ class ParallelWatcher:
                     )
 
     def _dispatch_next_issue(self, repo_cfg: RepoConfig) -> None:
-        try:
-            issues = self.gh.list_labeled_issues(repo_cfg.repo, repo_cfg.trigger_label)
-        except GitHubError as exc:
-            LOG.warning(
-                "Skipped issue poll for %s (will retry next tick): %s",
-                repo_cfg.repo,
-                exc,
-            )
-            return
-        except Exception:
-            LOG.exception("Failed listing issues for %s", repo_cfg.repo)
+        issues = self._poll_github(
+            f"issue poll for {repo_cfg.repo}",
+            lambda: self.gh.list_labeled_issues(repo_cfg.repo, repo_cfg.trigger_label),
+        )
+        if issues is None:
             return
 
         repo_key = repo_cfg.repo.lower()
@@ -341,18 +333,12 @@ class ParallelWatcher:
                 )
                 continue
 
-            with self._active_issues_lock:
-                self._active_issue_by_repo[repo_key] = issue.number
             active_slots = self._issues.try_submit(
                 repo_key,
-                lambda rc=repo_cfg, num=issue.number, rk=repo_key: self._run_issue_worker(
-                    rc, num, rk
-                ),
+                lambda rc=repo_cfg, num=issue.number: self._run_issue_worker(rc, num),
+                meta=(repo_key, issue.number),
             )
             if active_slots is None:
-                with self._active_issues_lock:
-                    if self._active_issue_by_repo.get(repo_key) == issue.number:
-                        self._active_issue_by_repo.pop(repo_key, None)
                 return
             LOG.info(
                 "Dispatching %s#%s (%d/%d concurrent repo slots active)",
@@ -363,9 +349,7 @@ class ParallelWatcher:
             )
             return
 
-    def _run_issue_worker(
-        self, repo_cfg: RepoConfig, issue_number: int, repo_key: str
-    ) -> None:
+    def _run_issue_worker(self, repo_cfg: RepoConfig, issue_number: int) -> None:
         try:
             run_issue_pipeline(
                 config=self.config,
@@ -379,10 +363,6 @@ class ParallelWatcher:
         except Exception:
             # Error already logged & reported on GitHub inside run_issue_pipeline.
             pass
-        finally:
-            with self._active_issues_lock:
-                if self._active_issue_by_repo.get(repo_key) == issue_number:
-                    self._active_issue_by_repo.pop(repo_key, None)
 
 
 def poll_once(
@@ -444,6 +424,9 @@ def watch_forever(
         state_store=state_store,
         dry_run=dry_run,
     )
+    set_stop = getattr(gh, "set_stop_check", None)
+    if callable(set_stop):
+        set_stop(lambda: stop_signal is not None)
     try:
         while stop_signal is None:
             watcher.poll_tick()
@@ -456,6 +439,8 @@ def watch_forever(
             stop_signal,
         )
     finally:
+        if callable(set_stop):
+            set_stop(None)
         watcher.shutdown()
 
     LOG.info("Watcher stopped cleanly.")

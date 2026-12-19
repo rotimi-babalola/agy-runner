@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -82,9 +83,14 @@ def _skill_path(skills_dir: Path, name: str) -> str:
     return str(skills_dir / name / "SKILL.md")
 
 
+def _tmp_repo_slug(repo: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "-", repo).strip("-") or "repo"
+
+
 def build_to_spec_prompt(
     *, skills_dir: Path, repo: str, issue: GitHubIssue
 ) -> str:
+    tmp_spec_path = f"/tmp/agy-{_tmp_repo_slug(repo)}-issue-{issue.number}-spec.md"
     return f"""You are running in unattended local automation mode on repository `{repo}`.
 
 First, read and follow the skill instructions at:
@@ -105,8 +111,8 @@ Issue details:
 Unattended mode overrides (CRITICAL):
 1. Do NOT pause to interview the user or ask for confirmation on testing seams. Explore the codebase, choose the cleanest high-level testing seams, and proceed immediately.
 2. Preserve the original short problem note inside a collapsed `<details><summary>Original issue</summary>...</details>` block at the bottom, and replace the main issue body with the full spec template from `to-spec`:
-   - Write the full updated markdown body to a temporary file under `/tmp` (e.g. `/tmp/agy-issue-{issue.number}-spec.md`) using file write tools (never inside the git repo).
-   - Update the issue with a standalone command: `gh issue edit {issue.number} --repo {repo} --body-file /tmp/agy-issue-{issue.number}-spec.md`.
+   - Write the full updated markdown body to a temporary file under `/tmp` (e.g. `{tmp_spec_path}`) using file write tools (never inside the git repo).
+   - Update the issue with a standalone command: `gh issue edit {issue.number} --repo {repo} --body-file {tmp_spec_path}`.
    - Do NOT use shell command substitution (`$(...)`), heredocs (`<<`), pipes, or `&&` chains with `gh` (those break prefix-based permission allow rules in unattended mode).
 3. Do NOT modify or commit any repository code files during this step.
 4. Return JSON matching the required schema."""
@@ -115,6 +121,9 @@ Unattended mode overrides (CRITICAL):
 def build_to_tickets_prompt(
     *, skills_dir: Path, repo: str, parent_issue: GitHubIssue
 ) -> str:
+    tmp_ticket_path = (
+        f"/tmp/agy-{_tmp_repo_slug(repo)}-issue-{parent_issue.number}-ticket-1.md"
+    )
     return f"""You are running in unattended local automation mode on repository `{repo}`.
 
 First, read and follow the skill instructions at:
@@ -138,8 +147,8 @@ Unattended mode overrides (CRITICAL):
    - Aim for 1–5 small, cleanly ordered, strictly sequential vertical slices (each ticket builds cleanly on top of the previous one).
    - If the spec is small enough for a single clean PR, create 1 ticket rather than over-splitting.
 3. Publish each ticket to GitHub Issues in dependency order (blockers first):
-   - Write each ticket's markdown body to a temporary file under `/tmp` (e.g. `/tmp/agy-issue-{parent_issue.number}-ticket-1.md`) using file write tools (never inside the git repo).
-   - Create each issue with a standalone command: `gh issue create --repo {repo} --title "..." --body-file /tmp/agy-issue-{parent_issue.number}-ticket-1.md` (with any `--label` flags as needed).
+   - Write each ticket's markdown body to a temporary file under `/tmp` (e.g. `{tmp_ticket_path}`) using file write tools (never inside the git repo).
+   - Create each issue with a standalone command: `gh issue create --repo {repo} --title "..." --body-file {tmp_ticket_path}` (with any `--label` flags as needed).
    - CRITICAL: Do NOT use shell command substitution (`$(cat <<'EOF' ...)`), heredocs (`<<`), pipes, or `&&` chains with `gh issue create` (those break prefix-based permission allow rules in unattended mode and will abort the session).
    - Include `Parent: #{parent_issue.number}` in each ticket body and reference real issue numbers for `Blocked by`.
    - Do NOT run mutating `gh api` calls (the `Parent: #{parent_issue.number}` link in the body is sufficient, and unapproved `gh api` calls will abort unattended mode).

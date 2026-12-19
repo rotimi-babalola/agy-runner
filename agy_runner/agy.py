@@ -35,11 +35,16 @@ def _display_cwd(cwd: Path) -> str:
     """Shorten worktree paths for cleaner log lines."""
     parts = cwd.parts
     if "worktrees" in parts:
-        idx = parts.index("worktrees")
+        idx = len(parts) - 1 - parts[::-1].index("worktrees")
         tail = "/".join(parts[idx + 1 :])
         if tail:
             return tail
     return str(cwd)
+
+
+def _format_stderr_note(stderr: str) -> str:
+    cleaned = stderr.strip()
+    return f"\nstderr preview: {cleaned[:600]}" if cleaned else ""
 
 
 def parse_agy_json_output(
@@ -47,17 +52,14 @@ def parse_agy_json_output(
 ) -> AgyResult:
     """Parse `agy -p --output-format json` stdout, with resilient fallbacks."""
     text = stdout.strip()
+    stderr_note = _format_stderr_note(stderr)
     if not text:
-        stderr_note = f"\nstderr preview: {stderr.strip()[:600]}" if stderr.strip() else ""
         raise AgyRunError(f"`agy -p` produced empty stdout.{stderr_note}")
 
     # Some environments may emit non-JSON prefix lines before the final JSON object.
     envelope = _extract_json_object(text)
     if envelope is None:
         if expect_structured:
-            stderr_note = (
-                f"\nstderr preview: {stderr.strip()[:600]}" if stderr.strip() else ""
-            )
             raise AgyRunError(
                 f"Expected JSON output from `agy -p`, got:\n{text[:500]}{stderr_note}"
             )
@@ -73,7 +75,7 @@ def parse_agy_json_output(
     if status and status not in {"SUCCESS", "OK", "COMPLETED"}:
         raise AgyRunError(
             f"`agy -p` finished with non-success status '{status}': "
-            f"{envelope.get('error') or envelope.get('response', '')}"
+            f"{envelope.get('error') or envelope.get('response', '')}{stderr_note}"
         )
 
     response = str(envelope.get("response") or envelope.get("result") or "")
@@ -93,17 +95,21 @@ def parse_agy_json_output(
             f"but `structured_output` was missing (conv={conv_id})."
         ]
         if not response.strip():
+            status_label = status or "unknown"
+            transcript_hint = (
+                f" Inspect `~/.gemini/antigravity-cli/brain/{conv_id}/.system_generated/logs/transcript.jsonl`."
+                if conv_id != "unknown"
+                else ""
+            )
             parts.append(
-                "Hint: `agy -p` exited with an empty response despite status=SUCCESS, "
+                f"Hint: `agy -p` exited with an empty response despite status={status_label}, "
                 "which usually means a tool call was denied in headless mode (e.g. a "
-                "command using `$(...)`/heredocs/pipes or an unapproved command). "
-                "Inspect `~/.gemini/antigravity-cli/brain/"
-                f"{conv_id}/.system_generated/logs/transcript.jsonl`."
+                f"command using `$(...)`/heredocs/pipes or an unapproved command).{transcript_hint}"
             )
         parts.append(f"Response preview: {response[:400]}")
         parts.append(f"Envelope preview: {envelope_preview}")
-        if stderr.strip():
-            parts.append(f"stderr preview: {stderr.strip()[:600]}")
+        if stderr_note:
+            parts.append(stderr_note.lstrip("\n"))
         raise AgyRunError("\n".join(parts))
 
     return AgyResult(

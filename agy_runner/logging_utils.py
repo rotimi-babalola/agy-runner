@@ -39,7 +39,7 @@ def _short_component(logger_name: str) -> str:
 
 
 def _supports_color(stream: TextIO) -> bool:
-    if os.environ.get("NO_COLOR") is not None:
+    if os.environ.get("NO_COLOR"):
         return False
     if os.environ.get("TERM", "").lower() == "dumb":
         return False

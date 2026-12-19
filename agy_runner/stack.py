@@ -9,7 +9,7 @@ from typing import Literal
 
 from .config import RepoConfig, RunnerConfig
 from .git_ops import remove_worktree
-from .github import GitHubClient
+from .github import GitHubClient, GitHubError
 from .state import (
     IssueRunState,
     IssueStatus,
@@ -29,13 +29,18 @@ StackOutcome = Literal["complete", "closed", "active"]
 
 def notify_macos(title: str, message: str) -> None:
     """Send a native macOS banner notification (best-effort)."""
-    safe_title = title.replace('"', "'")
-    safe_msg = message.replace('"', "'")
     subprocess.run(
         [
             "osascript",
             "-e",
-            f'display notification "{safe_msg}" with title "{safe_title}"',
+            "on run argv",
+            "-e",
+            "display notification (item 2 of argv) with title (item 1 of argv)",
+            "-e",
+            "end run",
+            "--",
+            title,
+            message,
         ],
         check=False,
         capture_output=True,
@@ -97,6 +102,12 @@ def sync_stack_tables(
                 current_pr_number=entry.pr_number,
             )
             gh.update_pr_body(repo, entry.pr_number, upsert_stack_table(pr.body, table))
+        except GitHubError as exc:
+            LOG.warning(
+                "Skipped stack table sync on PR #%s (GitHub error): %s",
+                entry.pr_number,
+                exc,
+            )
         except Exception:
             LOG.exception("Failed to sync stack table on PR #%s", entry.pr_number)
 
@@ -175,6 +186,14 @@ def _refresh_stack_pr_states(
             continue
         try:
             pr = gh.get_pr(repo, entry.pr_number)
+        except GitHubError as exc:
+            LOG.warning(
+                "Skipped merge-status check for %s PR #%s (will retry next tick): %s",
+                repo,
+                entry.pr_number,
+                exc,
+            )
+            continue
         except Exception:
             LOG.exception(
                 "Failed checking merge status for %s PR #%s", repo, entry.pr_number
@@ -211,7 +230,7 @@ def _apply_stack_updates(
     repo: str,
     parent_issue: int,
     status_updates: dict[int, PRStatus],
-    allowed_statuses: frozenset[str] = RECONCILABLE_ISSUE_STATUSES,
+    allowed_statuses: frozenset[IssueStatus] = RECONCILABLE_ISSUE_STATUSES,
     new_issue_status: IssueStatus | None = None,
     expected_stack_size: int | None = None,
 ) -> IssueRunState | None:
@@ -241,7 +260,7 @@ def finalize_completed_stack(
     state_store: StateStore,
     issue_state: IssueRunState,
     status_updates: dict[int, PRStatus] | None = None,
-    allowed_statuses: frozenset[str] = RECONCILABLE_ISSUE_STATUSES,
+    allowed_statuses: frozenset[IssueStatus] = RECONCILABLE_ISSUE_STATUSES,
 ) -> IssueRunState | None:
     """Close parent issue, post completion summary, remove labels, clean worktrees, mark completed."""
     updates = status_updates or {}
@@ -268,6 +287,22 @@ def finalize_completed_stack(
                 "Closed this issue and cleaned up local worktree(s)."
             ),
         )
+    except GitHubError as exc:
+        LOG.warning(
+            "Failed finalizing merged stack on GitHub for %s#%s (will retry next tick): %s",
+            repo_cfg.repo,
+            issue_state.parent_issue,
+            exc,
+        )
+        if updates:
+            _apply_stack_updates(
+                state_store=state_store,
+                repo=repo_cfg.repo,
+                parent_issue=issue_state.parent_issue,
+                status_updates=updates,
+                allowed_statuses=allowed_statuses,
+            )
+        return None
     except Exception:
         LOG.exception(
             "Failed finalizing merged stack on GitHub for %s#%s; will retry on next poll.",
@@ -293,6 +328,13 @@ def finalize_completed_stack(
                 repo_cfg.in_progress_label,
                 repo_cfg.needs_human_label,
             ],
+        )
+    except GitHubError as exc:
+        LOG.warning(
+            "Failed removing runner labels from completed issue %s#%s: %s",
+            repo_cfg.repo,
+            issue_state.parent_issue,
+            exc,
         )
     except Exception:
         LOG.warning(

@@ -15,13 +15,9 @@ from .agy import AgyClient
 from .config import DEFAULT_CONFIG_PATH, DEFAULT_DATA_DIR, RunnerConfig, load_config
 from .github import GitHubClient
 from .logging_utils import setup_logging
-from .pipeline import (
-    BOT_MARKER,
-    handle_pr_comment,
-    matches_chat_trigger,
-    run_issue_pipeline,
-    run_pr_review_only,
-)
+from .pipeline import run_issue_pipeline
+from .pr_chat import handle_pr_comment, matches_chat_trigger, run_pr_review_only
+from .stack import BOT_MARKER
 from .state import StateStore
 from .watcher import poll_once, watch_forever
 
@@ -44,10 +40,6 @@ LABEL_SPECS = (
     ("needs_human_label", "D93F0B", "agy-runner paused and needs your input"),
     ("pr_label", "5319E7", "PR created by agy-runner (watched for /agy comments)"),
 )
-
-
-def _setup_logging(verbose: bool) -> None:
-    setup_logging(verbose)
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -437,5 +429,5 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    _setup_logging(args.verbose)
+    setup_logging(args.verbose)
     return int(args.func(args))
