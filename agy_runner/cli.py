@@ -86,6 +86,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             "skills_dir": "~/.agents/skills",
         },
         "poll_interval_seconds": 60,
+        "max_concurrent_issues": 1,
         "max_review_rounds": 3,
         "min_passing_severity_score": 4,
         "notify_macos": True,

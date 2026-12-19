@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -22,6 +23,7 @@ from agy_runner.pipeline import (
     upsert_stack_table,
 )
 from agy_runner.state import IssueRunState, StackEntry, StateStore
+from agy_runner.watcher import ParallelWatcher
 
 
 class TestConfig(unittest.TestCase):
@@ -56,6 +58,36 @@ class TestConfig(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 load_config(cfg_path)
+
+    def test_max_concurrent_issues_capped_at_three(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_value in (0, 4):
+                cfg_path = Path(tmp) / f"bad-{bad_value}.json"
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "allowed_authors": ["alice"],
+                            "repos": [{"repo": "alice/app", "local_path": tmp}],
+                            "max_concurrent_issues": bad_value,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError):
+                    load_config(cfg_path)
+
+            ok_path = Path(tmp) / "ok.json"
+            ok_path.write_text(
+                json.dumps(
+                    {
+                        "allowed_authors": ["alice"],
+                        "repos": [{"repo": "alice/app", "local_path": tmp}],
+                        "max_concurrent_issues": 3,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(load_config(ok_path).max_concurrent_issues, 3)
 
     def test_init_and_add_repo_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -463,6 +495,116 @@ class TestPipelineFlow(unittest.TestCase):
                 "origin/ai/issue-10-01-slice-1",
             )
             self.assertEqual(gh.mark_pr_ready.call_count, 2)
+
+
+class TestParallelWatcherAndLocking(unittest.TestCase):
+    def test_state_store_concurrent_writes_preserve_all_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.json")
+
+            def worker(idx: int) -> None:
+                store.save_issue(
+                    IssueRunState(
+                        repo=f"alice/repo-{idx}",
+                        parent_issue=idx,
+                        status="ready",
+                    )
+                )
+                store.mark_comment_handled(f"alice/repo-{idx}", f"issue:{idx}")
+
+            threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+
+            reloaded = StateStore(Path(tmp) / "state.json")
+            for i in range(10):
+                self.assertIsNotNone(reloaded.get_issue(f"alice/repo-{i}", i))
+                self.assertTrue(reloaded.is_comment_handled(f"alice/repo-{i}", f"issue:{i}"))
+
+    @patch("agy_runner.watcher.handle_pr_comment")
+    @patch("agy_runner.watcher.run_issue_pipeline")
+    def test_parallel_repos_and_non_blocking_pr_chat(
+        self,
+        mock_run_issue: MagicMock,
+        mock_handle_chat: MagicMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repos = (
+                RepoConfig(repo="alice/repo-a", local_path=tmp),
+                RepoConfig(repo="alice/repo-b", local_path=tmp),
+                RepoConfig(repo="alice/repo-c", local_path=tmp),
+            )
+            cfg = RunnerConfig(
+                allowed_authors=("alice",),
+                repos=repos,
+                agy=AgyConfig(skills_dir=tmp),
+                data_dir=tmp / "data",
+                max_concurrent_issues=2,
+                notify_macos=False,
+            )
+            store = StateStore(tmp / "state.json")
+
+            # Two issue workers must overlap in real time (barrier proves concurrency),
+            # while repo-c stays queued because max_concurrent_issues=2, AND PR chat
+            # runs immediately while both issues are still blocked!
+            two_issues_started = threading.Barrier(2, timeout=5)
+            release_issues = threading.Event()
+            chat_done = threading.Event()
+            started_repos: list[str] = []
+
+            def fake_run_issue(**kwargs: object) -> None:
+                repo_cfg = kwargs["repo_cfg"]
+                assert isinstance(repo_cfg, RepoConfig)
+                started_repos.append(repo_cfg.repo)
+                if len(started_repos) <= 2:
+                    two_issues_started.wait()
+                release_issues.wait(timeout=5)
+
+            def fake_handle_chat(**_kwargs: object) -> None:
+                chat_done.set()
+
+            mock_run_issue.side_effect = fake_run_issue
+            mock_handle_chat.side_effect = fake_handle_chat
+
+            gh = MagicMock()
+            gh.list_open_prs_by_label.side_effect = lambda repo, _lbl: (
+                [GitHubPR(7, "PR 7", "body", "https://x/7", "b1", "main", False, "OPEN")]
+                if repo == "alice/repo-a"
+                else []
+            )
+            gh.list_pr_comments.return_value = [
+                GitHubComment(
+                    id="issue:77",
+                    author="alice",
+                    body="/agy why did you do this?",
+                    created_at="2026-12-19T10:00:00Z",
+                    url="https://x",
+                    kind="issue_comment",
+                )
+            ]
+            gh.list_labeled_issues.side_effect = lambda repo, _lbl: [
+                GitHubIssue(1, "Issue 1", "body", "https://x/1", "alice", ("ai-build",)),
+                GitHubIssue(2, "Issue 2", "body", "https://x/2", "alice", ("ai-build",)),
+            ]
+
+            watcher = ParallelWatcher(
+                config=cfg, gh=gh, agy=MagicMock(), state_store=store
+            )
+            try:
+                watcher.poll_tick()
+                # PR chat must complete even while both issue builds are still blocked!
+                self.assertTrue(chat_done.wait(timeout=5))
+                # A second poll tick while repo-a & repo-b are running must NOT dispatch repo-c
+                # or a second issue in repo-a/repo-b.
+                watcher.poll_tick()
+                self.assertEqual(mock_run_issue.call_count, 2)
+                self.assertEqual(set(started_repos), {"alice/repo-a", "alice/repo-b"})
+            finally:
+                release_issues.set()
+                watcher.shutdown()
 
 
 if __name__ == "__main__":

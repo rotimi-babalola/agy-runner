@@ -279,7 +279,9 @@ def run_pr_review_only(
         issue_state, stack_idx = stack_lookup
         parent_num = issue_state.parent_issue
         sub_num = issue_state.stack[stack_idx].sub_issue_number
-        if issue_state.worktree_path:
+        # Always keep a separate `pr-<N>` worktree when the issue build is active
+        # so PR Q&A never collides with an in-progress branch checkout.
+        if issue_state.worktree_path and issue_state.status != "running":
             worktree_dir = Path(issue_state.worktree_path)
 
     ensure_worktree(
@@ -768,7 +770,9 @@ def handle_pr_comment(
         issue_state, stack_idx = stack_lookup
         parent_num = issue_state.parent_issue
         sub_num = issue_state.stack[stack_idx].sub_issue_number
-        if issue_state.worktree_path:
+        # Always keep a separate `pr-<N>` worktree when the issue build is active
+        # so PR Q&A never collides with an in-progress branch checkout.
+        if issue_state.worktree_path and issue_state.status != "running":
             worktree_dir = Path(issue_state.worktree_path)
 
     ensure_worktree(

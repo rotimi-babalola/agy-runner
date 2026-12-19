@@ -1,14 +1,17 @@
-"""Atomic local JSON state tracking for processed issues, PR stacks, and comments."""
+"""Thread-safe and process-safe local JSON state tracking."""
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import tempfile
+import threading
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 def _utc_now() -> str:
@@ -91,31 +94,49 @@ class IssueRunState:
 
 
 class StateStore:
-    """Atomic file-backed store for runner state."""
+    """Thread-safe and cross-process-safe atomic JSON store for runner state."""
 
     def __init__(self, state_path: Path) -> None:
         self.state_path = state_path
+        self.lock_path = state_path.with_suffix(state_path.suffix + ".lock")
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        self._data = self._load()
+        self._thread_lock = threading.RLock()
 
-    def _load(self) -> dict[str, Any]:
+    @contextmanager
+    def _locked_data(self, *, write: bool = False) -> Iterator[dict[str, Any]]:
+        """Acquire both thread and advisory file lock, read fresh state, and optionally flush."""
+        with self._thread_lock:
+            with self.lock_path.open("a+", encoding="utf-8") as lock_file:
+                lock_mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+                fcntl.flock(lock_file.fileno(), lock_mode)
+                try:
+                    data = self._read_disk()
+                    yield data
+                    if write:
+                        self._write_disk(data)
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _read_disk(self) -> dict[str, Any]:
         if not self.state_path.exists():
             return {"issues": {}, "handled_comments": {}}
         try:
             loaded = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                return {"issues": {}, "handled_comments": {}}
             loaded.setdefault("issues", {})
             loaded.setdefault("handled_comments", {})
             return loaded
         except json.JSONDecodeError:
             return {"issues": {}, "handled_comments": {}}
 
-    def _save(self) -> None:
+    def _write_disk(self, data: dict[str, Any]) -> None:
         fd, tmp_name = tempfile.mkstemp(
             dir=str(self.state_path.parent), prefix=".state-", suffix=".tmp"
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(self._data, handle, indent=2, sort_keys=True)
+                json.dump(data, handle, indent=2, sort_keys=True)
             os.replace(tmp_name, self.state_path)
         finally:
             if os.path.exists(tmp_name):
@@ -126,35 +147,38 @@ class StateStore:
         return f"{repo.lower()}#{issue_number}"
 
     def get_issue(self, repo: str, issue_number: int) -> IssueRunState | None:
-        raw = self._data["issues"].get(self._issue_key(repo, issue_number))
-        return IssueRunState.from_dict(raw) if raw else None
+        with self._locked_data(write=False) as data:
+            raw = data["issues"].get(self._issue_key(repo, issue_number))
+            return IssueRunState.from_dict(raw) if raw else None
 
     def save_issue(self, state: IssueRunState) -> None:
         state.updated_at = _utc_now()
-        self._data["issues"][self._issue_key(state.repo, state.parent_issue)] = (
-            state.to_dict()
-        )
-        self._save()
+        with self._locked_data(write=True) as data:
+            data["issues"][self._issue_key(state.repo, state.parent_issue)] = (
+                state.to_dict()
+            )
 
     def find_stack_for_pr(
         self, repo: str, pr_number: int
     ) -> tuple[IssueRunState, int] | None:
         """Return (IssueRunState, index_in_stack) if a PR belongs to a tracked stack."""
         repo_lower = repo.lower()
-        for raw in self._data["issues"].values():
-            if str(raw.get("repo", "")).lower() != repo_lower:
-                continue
-            issue_state = IssueRunState.from_dict(raw)
-            for idx, entry in enumerate(issue_state.stack):
-                if entry.pr_number == pr_number:
-                    return issue_state, idx
-        return None
+        with self._locked_data(write=False) as data:
+            for raw in data["issues"].values():
+                if str(raw.get("repo", "")).lower() != repo_lower:
+                    continue
+                issue_state = IssueRunState.from_dict(raw)
+                for idx, entry in enumerate(issue_state.stack):
+                    if entry.pr_number == pr_number:
+                        return issue_state, idx
+            return None
 
     def is_comment_handled(self, repo: str, comment_id: str) -> bool:
         key = f"{repo.lower()}:{comment_id}"
-        return key in self._data["handled_comments"]
+        with self._locked_data(write=False) as data:
+            return key in data["handled_comments"]
 
     def mark_comment_handled(self, repo: str, comment_id: str) -> None:
         key = f"{repo.lower()}:{comment_id}"
-        self._data["handled_comments"][key] = _utc_now()
-        self._save()
+        with self._locked_data(write=True) as data:
+            data["handled_comments"][key] = _utc_now()

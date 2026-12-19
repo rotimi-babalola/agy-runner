@@ -28,7 +28,7 @@ This project is designed to stay strictly within Google Antigravity's Terms of S
 
 * **Unmodified official CLI only:** Runs the official `agy -p` binary locally as a subprocess. It **never** reads, extracts, copies, or proxies OAuth tokens or credentials.
 * **Personal, single-user use:** Keep `allowed_authors` restricted to **your own GitHub username only**. Do not share or pool a personal subscription across a team (for shared team CI, use Google Cloud Vertex AI, Gemini API keys, or Gemini Enterprise).
-* **Built-in rate-limit & safety guardrails:** Serial execution (1 issue at a time), minimum 15s polling interval (default `60s`), bounded review-fix rounds (default `3`), per-turn timeout (`25m`), and `--sandbox` enabled by default.
+* **Built-in rate-limit & safety guardrails:** Bounded parallel repos (`max_concurrent_issues` capped at `3`, default `1`, at most 1 active issue per repo), non-blocking `/agy` PR Q&A replies, minimum 15s polling interval (default `60s`), bounded review-fix rounds (default `3`), per-turn timeout (`25m`), and `--sandbox` enabled by default.
 * **No secrets stored in this repo:** Your local config (`~/.agy-runner/config.json`) and state (`~/.agy-runner/state.json`) live outside the repository.
 
 ---

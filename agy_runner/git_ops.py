@@ -5,9 +5,22 @@ from __future__ import annotations
 import logging
 import re
 import subprocess
+import threading
 from pathlib import Path
 
 LOG = logging.getLogger(__name__)
+_REPO_LOCKS: dict[Path, threading.Lock] = {}
+_REPO_LOCKS_GUARD = threading.Lock()
+
+
+def _repo_lock(repo_root: Path) -> threading.Lock:
+    resolved = repo_root.resolve()
+    with _REPO_LOCKS_GUARD:
+        lock = _REPO_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _REPO_LOCKS[resolved] = lock
+        return lock
 
 
 class GitError(RuntimeError):
@@ -41,18 +54,19 @@ def ensure_worktree(
     start_ref: str,
 ) -> Path:
     """Create or refresh an isolated git worktree without touching main checkout."""
-    run_git(["fetch", "origin", "--prune"], cwd=repo_root)
-    worktree_dir.parent.mkdir(parents=True, exist_ok=True)
+    with _repo_lock(repo_root):
+        run_git(["fetch", "origin", "--prune"], cwd=repo_root)
+        worktree_dir.parent.mkdir(parents=True, exist_ok=True)
 
-    if worktree_dir.exists() and (worktree_dir / ".git").exists():
-        run_git(["fetch", "origin", "--prune"], cwd=worktree_dir)
+        if worktree_dir.exists() and (worktree_dir / ".git").exists():
+            run_git(["fetch", "origin", "--prune"], cwd=worktree_dir)
+            return worktree_dir
+
+        run_git(
+            ["worktree", "add", "--detach", str(worktree_dir), f"origin/{start_ref}"],
+            cwd=repo_root,
+        )
         return worktree_dir
-
-    run_git(
-        ["worktree", "add", "--detach", str(worktree_dir), f"origin/{start_ref}"],
-        cwd=repo_root,
-    )
-    return worktree_dir
 
 
 def checkout_branch(
@@ -127,8 +141,9 @@ def restack_branch(
 
 def remove_worktree(repo_root: Path, worktree_dir: Path) -> None:
     if worktree_dir.exists():
-        subprocess.run(
-            ["git", "worktree", "remove", "--force", str(worktree_dir)],
-            cwd=str(repo_root),
-            check=False,
-        )
+        with _repo_lock(repo_root):
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(worktree_dir)],
+                cwd=str(repo_root),
+                check=False,
+            )
