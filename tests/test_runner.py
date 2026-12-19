@@ -1,0 +1,469 @@
+"""Unit tests for agy-issue-runner."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+from agy_runner.agy import AgyResult, AgyRunError, parse_agy_json_output
+from agy_runner.cli import build_parser, main as cli_main
+from agy_runner.config import AgyConfig, RepoConfig, RunnerConfig, load_config
+from agy_runner.github import GitHubComment, GitHubIssue, GitHubPR
+from agy_runner.pipeline import (
+    BOT_MARKER,
+    handle_pr_comment,
+    matches_chat_trigger,
+    parse_tickets_from_issue_comments,
+    render_stack_table,
+    run_issue_pipeline,
+    upsert_stack_table,
+)
+from agy_runner.state import IssueRunState, StackEntry, StateStore
+
+
+class TestConfig(unittest.TestCase):
+    def test_load_valid_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "allowed_authors": ["Alice-Dev"],
+                        "repos": [
+                            {"repo": "alice/app", "local_path": tmp}
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertTrue(cfg.is_author_allowed("alice-dev"))
+            self.assertFalse(cfg.is_author_allowed("stranger"))
+            self.assertEqual(cfg.max_review_rounds, 3)
+            self.assertEqual(cfg.min_passing_severity_score, 4)
+
+    def test_rejects_empty_allowed_authors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {"allowed_authors": [], "repos": [{"repo": "a/b", "local_path": tmp}]}
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_config(cfg_path)
+
+    def test_init_and_add_repo_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            rc1 = cli_main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "init",
+                    "--github-user",
+                    "alice",
+                    "--repo",
+                    "alice/repo-one",
+                    "--local-path",
+                    tmp,
+                ]
+            )
+            self.assertEqual(rc1, 0)
+
+            rc2 = cli_main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "add-repo",
+                    "--repo",
+                    "alice/repo-two",
+                    "--local-path",
+                    tmp,
+                    "--default-branch",
+                    "master",
+                ]
+            )
+            self.assertEqual(rc2, 0)
+
+            # Duplicate repo should be rejected cleanly
+            rc_dup = cli_main(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "add-repo",
+                    "--repo",
+                    "alice/repo-two",
+                    "--local-path",
+                    tmp,
+                ]
+            )
+            self.assertEqual(rc_dup, 1)
+
+            cfg = load_config(cfg_path)
+            self.assertEqual(len(cfg.repos), 2)
+            self.assertEqual(cfg.repos[1].repo, "alice/repo-two")
+            self.assertEqual(cfg.repos[1].default_branch, "master")
+
+    def test_verbose_flag_works_before_or_after_subcommand(self) -> None:
+        parser = build_parser()
+        args_before = parser.parse_args(["-v", "run", "--repo", "a/b", "--issue", "1"])
+        args_after = parser.parse_args(["run", "--repo", "a/b", "--issue", "1", "-v"])
+        self.assertTrue(args_before.verbose)
+        self.assertTrue(args_after.verbose)
+
+
+class TestAgyParser(unittest.TestCase):
+    def test_parses_structured_envelope(self) -> None:
+        raw = json.dumps(
+            {
+                "conversation_id": "conv-123",
+                "status": "SUCCESS",
+                "response": "Done",
+                "duration_seconds": 4.2,
+                "structured_output": {"overall_score": 4, "review_markdown": "Looks good"},
+            }
+        )
+        res = parse_agy_json_output(raw, expect_structured=True)
+        self.assertEqual(res.conversation_id, "conv-123")
+        self.assertEqual(res.structured_output["overall_score"], 4)
+
+    def test_falls_back_to_fenced_json_in_response(self) -> None:
+        raw = json.dumps(
+            {
+                "status": "SUCCESS",
+                "response": 'Summary:\n```json\n{"overall_score": 2}\n```',
+            }
+        )
+        res = parse_agy_json_output(raw, expect_structured=True)
+        self.assertEqual(res.structured_output["overall_score"], 2)
+
+    def test_raises_on_failed_status(self) -> None:
+        raw = json.dumps({"status": "ERROR", "error": "timeout"})
+        with self.assertRaises(AgyRunError):
+            parse_agy_json_output(raw)
+
+
+class TestStackTableAndState(unittest.TestCase):
+    def test_upsert_stack_table_replaces_in_place(self) -> None:
+        stack = [
+            StackEntry(101, "Step 1", "ai/issue-10-01", "main", 50, "https://x/50", "ready", 5),
+            StackEntry(102, "Step 2", "ai/issue-10-02", "ai/issue-10-01", 51, "https://x/51", "draft", 3),
+        ]
+        table1 = render_stack_table(parent_issue=10, stack=stack[:1], current_pr_number=50)
+        body = upsert_stack_table("Intro text", table1)
+        self.assertIn("#50 **(this PR)**", body)
+
+        table2 = render_stack_table(parent_issue=10, stack=stack, current_pr_number=50)
+        updated = upsert_stack_table(body, table2)
+        self.assertEqual(updated.count("Stacked PRs for #10"), 1)
+        self.assertIn("#51", updated)
+        self.assertIn("Intro text", updated)
+
+    def test_state_store_roundtrip_and_pr_lookup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = StateStore(Path(tmp) / "state.json")
+            state = IssueRunState(
+                repo="alice/app",
+                parent_issue=10,
+                status="ready",
+                stack=[
+                    StackEntry(11, "First", "b1", "main", 21, "https://x/21", "ready", 4),
+                    StackEntry(12, "Second", "b2", "b1", 22, "https://x/22", "ready", 5),
+                ],
+            )
+            store.save_issue(state)
+
+            reloaded = StateStore(Path(tmp) / "state.json")
+            found = reloaded.find_stack_for_pr("alice/app", 22)
+            self.assertIsNotNone(found)
+            found_state, idx = found
+            self.assertEqual(found_state.parent_issue, 10)
+            self.assertEqual(idx, 1)
+
+            self.assertFalse(reloaded.is_comment_handled("alice/app", "issue:999"))
+            reloaded.mark_comment_handled("alice/app", "issue:999")
+            self.assertTrue(reloaded.is_comment_handled("alice/app", "issue:999"))
+
+
+class TestPipelineFlow(unittest.TestCase):
+    def _make_config(self, tmp: Path) -> tuple[RunnerConfig, RepoConfig]:
+        repo_cfg = RepoConfig(repo="alice/app", local_path=tmp)
+        cfg = RunnerConfig(
+            allowed_authors=("alice",),
+            repos=(repo_cfg,),
+            agy=AgyConfig(skills_dir=tmp),
+            data_dir=tmp / "data",
+            max_review_rounds=3,
+            min_passing_severity_score=4,
+            notify_macos=False,
+        )
+        return cfg, repo_cfg
+
+    @patch("agy_runner.pipeline.push_branch")
+    @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
+    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pipeline.checkout_branch")
+    @patch("agy_runner.pipeline.ensure_worktree")
+    def test_stacked_pr_review_fix_loop_passes_on_round_2(
+        self,
+        _mock_wt: MagicMock,
+        mock_checkout: MagicMock,
+        _mock_uncommitted: MagicMock,
+        _mock_ahead: MagicMock,
+        _mock_push: MagicMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, repo_cfg = self._make_config(tmp)
+            store = StateStore(tmp / "state.json")
+
+            gh = MagicMock()
+            gh.get_issue.return_value = GitHubIssue(
+                number=10,
+                title="Add exports",
+                body="Rough idea",
+                url="https://github.com/alice/app/issues/10",
+                author="alice",
+                labels=("ai-build",),
+            )
+            gh.create_draft_pr.side_effect = [
+                GitHubPR(50, "[1/2] Slice 1", "body", "https://x/50", "ai/issue-10-01-slice-1", "main", True, "OPEN"),
+                GitHubPR(51, "[2/2] Slice 2", "body", "https://x/51", "ai/issue-10-02-slice-2", "ai/issue-10-01-slice-1", True, "OPEN"),
+            ]
+            gh.get_pr.side_effect = lambda _repo, num: GitHubPR(
+                num, f"PR {num}", "body", f"https://x/{num}", f"b{num}", "main", True, "OPEN"
+            )
+
+            agy = MagicMock()
+            agy.run_prompt.side_effect = [
+                # 1. to-spec
+                AgyResult("spec ok", {"spec_updated": True, "summary": "Spec added"}, "c1", 1.0, {}),
+                # 2. to-tickets -> 2 stacked slices
+                AgyResult(
+                    "tickets ok",
+                    {
+                        "rationale": "Two vertical slices",
+                        "tickets": [
+                            {"number": 11, "title": "Slice 1", "slug": "slice-1", "blocked_by": [], "deliverable": "D1"},
+                            {"number": 12, "title": "Slice 2", "slug": "slice-2", "blocked_by": [11], "deliverable": "D2"},
+                        ],
+                    },
+                    "c2",
+                    1.0,
+                    {},
+                ),
+                # 3. PR #50 implement
+                AgyResult("implemented 1", None, "c3", 1.0, {}),
+                # 4. PR #50 review round 1 -> score 2/5 (triggers fixer!)
+                AgyResult("r1", {"overall_score": 2, "merged_verdict": "Block", "blocking_summary": "Fix X", "review_markdown": "Found [S2]"}, "c4", 1.0, {}),
+                # 5. PR #50 fixer
+                AgyResult("fixed", None, "c5", 1.0, {}),
+                # 6. PR #50 review round 2 -> score 4/5 (passes!)
+                AgyResult("r2", {"overall_score": 4, "merged_verdict": "Pass", "blocking_summary": "None", "review_markdown": "Clean"}, "c6", 1.0, {}),
+                # 7. PR #51 implement
+                AgyResult("implemented 2", None, "c7", 1.0, {}),
+                # 8. PR #51 review round 1 -> score 5/5 (passes immediately!)
+                AgyResult("r3", {"overall_score": 5, "merged_verdict": "Pass", "blocking_summary": "None", "review_markdown": "Ship it"}, "c8", 1.0, {}),
+            ]
+
+            result = run_issue_pipeline(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                issue_number=10,
+                gh=gh,
+                agy=agy,
+                state_store=store,
+            )
+
+            self.assertEqual(result.status, "ready")
+            self.assertEqual(len(result.stack), 2)
+            # Second branch must stack on top of first PR's branch
+            self.assertEqual(result.stack[0].base_branch, "main")
+            self.assertEqual(result.stack[1].base_branch, "ai/issue-10-01-slice-1")
+            self.assertEqual(result.stack[0].last_score, 4)
+            self.assertEqual(result.stack[1].last_score, 5)
+            self.assertEqual(gh.mark_pr_ready.call_count, 2)
+            # Confirm 2nd checkout branched off origin/<first-branch>
+            self.assertEqual(
+                mock_checkout.call_args_list[1].kwargs["base_ref"],
+                "origin/ai/issue-10-01-slice-1",
+            )
+            # Confirm review calls do NOT force --mode plan (which pauses for plan approval)
+            for call in agy.run_prompt.call_args_list:
+                self.assertNotEqual(call.kwargs.get("mode_override"), "plan")
+
+    def test_pr_comment_ignores_bot_marker_and_non_allowed_author(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, repo_cfg = self._make_config(tmp)
+            store = StateStore(tmp / "state.json")
+            gh = MagicMock()
+            agy = MagicMock()
+            pr = GitHubPR(50, "PR", "body", "https://x/50", "b1", "main", False, "OPEN")
+
+            # Bot's own comment containing /agy should never trigger a reply loop
+            bot_comment = GitHubComment(
+                id="issue:1",
+                author="alice",
+                body=f"{BOT_MARKER}\nComment `/agy ...` anytime.",
+                created_at="2026-12-18T10:00:00Z",
+                url="https://x",
+                kind="issue_comment",
+            )
+            handle_pr_comment(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                pr=pr,
+                comment=bot_comment,
+                gh=gh,
+                agy=agy,
+                state_store=store,
+            )
+            agy.run_prompt.assert_not_called()
+
+            # Untrusted author should be ignored
+            other_comment = GitHubComment(
+                id="issue:2",
+                author="random-user",
+                body="/agy delete everything",
+                created_at="2026-12-18T10:01:00Z",
+                url="https://x",
+                kind="issue_comment",
+            )
+            handle_pr_comment(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                pr=pr,
+                comment=other_comment,
+                gh=gh,
+                agy=agy,
+                state_store=store,
+            )
+            agy.run_prompt.assert_not_called()
+
+    def test_chat_trigger_ignores_urls_and_paths(self) -> None:
+        self.assertTrue(matches_chat_trigger("/agy why did you do this?", "/agy"))
+        self.assertTrue(matches_chat_trigger("Hey\n/agy: explain line 4", "/agy"))
+        self.assertFalse(matches_chat_trigger("See https://example.com/agy/docs", "/agy"))
+        self.assertFalse(matches_chat_trigger("Edited foo/agy.py", "/agy"))
+
+    @patch("agy_runner.pipeline.push_branch")
+    @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
+    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pipeline.checkout_existing_remote_branch")
+    @patch("agy_runner.pipeline.checkout_branch")
+    @patch("agy_runner.pipeline.ensure_worktree")
+    def test_resume_finishes_existing_draft_pr_and_builds_remaining_stack(
+        self,
+        _mock_wt: MagicMock,
+        mock_checkout: MagicMock,
+        mock_checkout_existing: MagicMock,
+        _mock_uncommitted: MagicMock,
+        _mock_ahead: MagicMock,
+        _mock_push: MagicMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, repo_cfg = self._make_config(tmp)
+            store = StateStore(tmp / "state.json")
+
+            # Simulate an older interrupted run where state.json had PR #50 as draft,
+            # and tickets are recovered from the parent issue's bot comment.
+            store.save_issue(
+                IssueRunState(
+                    repo="alice/app",
+                    parent_issue=10,
+                    status="failed",
+                    stack=[
+                        StackEntry(
+                            11,
+                            "Slice 1",
+                            "ai/issue-10-01-slice-1",
+                            "main",
+                            50,
+                            "https://x/50",
+                            "draft",
+                        )
+                    ],
+                )
+            )
+
+            bot_summary = (
+                f"{BOT_MARKER}\n"
+                "Spec updated and split into **2** ordered sub-ticket(s):\n\n"
+                "1. #11 — Slice 1\n"
+                "2. #12 — Slice 2\n"
+            )
+            self.assertEqual(
+                [t["number"] for t in parse_tickets_from_issue_comments(({"body": bot_summary},))],
+                [11, 12],
+            )
+
+            gh = MagicMock()
+            gh.get_issue.return_value = GitHubIssue(
+                number=10,
+                title="Add exports",
+                body="Full spec",
+                url="https://github.com/alice/app/issues/10",
+                author="alice",
+                labels=("ai-needs-human",),
+                comments=({"body": bot_summary},),
+            )
+            pr50 = GitHubPR(
+                50, "[1/2] Slice 1", "body", "https://x/50", "ai/issue-10-01-slice-1", "main", True, "OPEN"
+            )
+            pr51 = GitHubPR(
+                51,
+                "[2/2] Slice 2",
+                "body",
+                "https://x/51",
+                "ai/issue-10-02-slice-2",
+                "ai/issue-10-01-slice-1",
+                True,
+                "OPEN",
+            )
+            gh.get_pr.side_effect = lambda _repo, num: pr50 if num == 50 else pr51
+            gh.find_pr_by_head.return_value = None
+            gh.create_draft_pr.return_value = pr51
+
+            agy = MagicMock()
+            agy.run_prompt.side_effect = [
+                # 1. Review existing Draft PR #50 -> passes immediately!
+                AgyResult("r1", {"overall_score": 4, "merged_verdict": "Pass", "blocking_summary": "None", "review_markdown": "Clean"}, "c1", 1.0, {}),
+                # 2. Implement remaining ticket #12
+                AgyResult("impl2", None, "c2", 1.0, {}),
+                # 3. Review PR #51 -> passes!
+                AgyResult("r2", {"overall_score": 5, "merged_verdict": "Pass", "blocking_summary": "None", "review_markdown": "Ship it"}, "c3", 1.0, {}),
+            ]
+
+            result = run_issue_pipeline(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                issue_number=10,
+                gh=gh,
+                agy=agy,
+                state_store=store,
+                resume=True,
+            )
+
+            self.assertEqual(result.status, "ready")
+            self.assertEqual(len(result.stack), 2)
+            # Only 3 agy turns ran (no to-spec, no to-tickets, no re-implement of #11)
+            self.assertEqual(agy.run_prompt.call_count, 3)
+            mock_checkout_existing.assert_called_once()
+            # Ticket #12 branched cleanly off PR #50's branch
+            mock_checkout.assert_called_once()
+            self.assertEqual(
+                mock_checkout.call_args.kwargs["base_ref"],
+                "origin/ai/issue-10-01-slice-1",
+            )
+            self.assertEqual(gh.mark_pr_ready.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

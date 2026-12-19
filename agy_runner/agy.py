@@ -1,0 +1,199 @@
+"""Wrapper around the unmodified Antigravity CLI (`agy -p`)."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import subprocess
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .config import AgyConfig
+
+LOG = logging.getLogger(__name__)
+
+
+class AgyRunError(RuntimeError):
+    """Raised when `agy -p` exits non-zero or returns unusable output."""
+
+
+@dataclass(frozen=True)
+class AgyResult:
+    """Normalized output from a single `agy -p --output-format json` turn."""
+
+    response: str
+    structured_output: dict[str, Any] | None
+    conversation_id: str | None
+    duration_seconds: float | None
+    raw_envelope: dict[str, Any]
+
+
+def parse_agy_json_output(
+    stdout: str, expect_structured: bool = False
+) -> AgyResult:
+    """Parse `agy -p --output-format json` stdout, with resilient fallbacks."""
+    text = stdout.strip()
+    if not text:
+        raise AgyRunError("`agy -p` produced empty stdout.")
+
+    # Some environments may emit non-JSON prefix lines before the final JSON object.
+    envelope = _extract_json_object(text)
+    if envelope is None:
+        if expect_structured:
+            raise AgyRunError(
+                f"Expected JSON output from `agy -p`, got:\n{text[:500]}"
+            )
+        return AgyResult(
+            response=text,
+            structured_output=None,
+            conversation_id=None,
+            duration_seconds=None,
+            raw_envelope={},
+        )
+
+    status = str(envelope.get("status", "")).upper()
+    if status and status not in {"SUCCESS", "OK", "COMPLETED"}:
+        raise AgyRunError(
+            f"`agy -p` finished with non-success status '{status}': "
+            f"{envelope.get('error') or envelope.get('response', '')}"
+        )
+
+    response = str(envelope.get("response") or envelope.get("result") or "")
+    structured = envelope.get("structured_output")
+
+    # Fallback: if structured_output wasn't populated separately, try parsing response.
+    if structured is None and expect_structured and response:
+        parsed = _extract_json_object(response)
+        if parsed is not None:
+            structured = parsed
+
+    if expect_structured and not isinstance(structured, dict):
+        envelope_preview = json.dumps(envelope, ensure_ascii=False)[:600]
+        raise AgyRunError(
+            "Expected structured JSON object from `agy -p`, "
+            f"but `structured_output` was missing.\n"
+            f"Response preview: {response[:400]}\n"
+            f"Envelope preview: {envelope_preview}"
+        )
+
+    return AgyResult(
+        response=response,
+        structured_output=structured if isinstance(structured, dict) else None,
+        conversation_id=envelope.get("conversation_id"),
+        duration_seconds=envelope.get("duration_seconds"),
+        raw_envelope=envelope,
+    )
+
+
+def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    """Extract a JSON object from raw text or a ```json fenced block."""
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed
+    except json.JSONDecodeError:
+        pass
+
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", raw, re.DOTALL)
+    if fenced:
+        try:
+            parsed = json.loads(fenced.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(raw[start : end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+
+    return None
+
+
+class AgyClient:
+    """Executes fresh, isolated `agy -p` sessions directly via subprocess."""
+
+    def __init__(self, config: AgyConfig) -> None:
+        self.config = config
+
+    def run_prompt(
+        self,
+        *,
+        prompt: str,
+        cwd: Path,
+        json_schema: dict[str, Any] | None = None,
+        mode_override: str | None = None,
+        dry_run: bool = False,
+    ) -> AgyResult:
+        """Run a single fresh `agy -p` turn in `cwd`."""
+        cmd = [
+            self.config.binary,
+            "-p",
+            prompt,
+            "--output-format",
+            "json",
+            "--mode",
+            mode_override or self.config.mode,
+            "--print-timeout",
+            self.config.print_timeout,
+        ]
+        if self.config.model:
+            cmd.extend(["--model", self.config.model])
+        if self.config.effort:
+            cmd.extend(["--effort", self.config.effort])
+        if self.config.sandbox:
+            cmd.append("--sandbox")
+        if self.config.dangerously_skip_permissions:
+            cmd.append("--dangerously-skip-permissions")
+
+        schema_file: Path | None = None
+        try:
+            if json_schema is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    suffix=".schema.json",
+                    delete=False,
+                    encoding="utf-8",
+                ) as tmp:
+                    json.dump(json_schema, tmp)
+                    schema_file = Path(tmp.name)
+                cmd.extend(["--json-schema", str(schema_file)])
+
+            LOG.info("Running agy -p in %s (schema=%s)", cwd, bool(json_schema))
+            if dry_run:
+                return AgyResult(
+                    response="[dry-run] skipped agy invocation",
+                    structured_output=None,
+                    conversation_id="dry-run",
+                    duration_seconds=0.0,
+                    raw_envelope={},
+                )
+
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise AgyRunError(
+                    f"`agy -p` exited with code {proc.returncode}.\n"
+                    f"stderr:\n{proc.stderr.strip()[:1200]}\n"
+                    f"stdout:\n{proc.stdout.strip()[:600]}"
+                )
+            return parse_agy_json_output(
+                proc.stdout, expect_structured=json_schema is not None
+            )
+        finally:
+            if schema_file and schema_file.exists():
+                schema_file.unlink(missing_ok=True)
