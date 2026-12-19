@@ -132,10 +132,14 @@ def upsert_stack_table(body: str, stack_table: str) -> str:
 def _sync_stack_tables(
     gh: GitHubClient, repo: str, parent_issue: int, stack: list[StackEntry]
 ) -> None:
-    """Keep every PR in the stack updated with links to all sibling PRs."""
+    """Keep every open PR in the stack updated with links to all sibling PRs."""
     for entry in stack:
+        if entry.status in {"merged", "closed"}:
+            continue
         try:
             pr = gh.get_pr(repo, entry.pr_number)
+            if pr.state.upper() != "OPEN":
+                continue
             table = render_stack_table(
                 parent_issue=parent_issue,
                 stack=stack,
@@ -149,6 +153,38 @@ def _sync_stack_tables(
 def _worktree_path(config: RunnerConfig, repo_cfg: RepoConfig, issue_num: int) -> Path:
     repo_dir = repo_cfg.repo.replace("/", "__")
     return config.data_dir / "worktrees" / repo_dir / f"issue-{issue_num}"
+
+
+def _pr_worktree_path(
+    config: RunnerConfig, repo_cfg: RepoConfig, pr_number: int
+) -> Path:
+    repo_dir = repo_cfg.repo.replace("/", "__")
+    return config.data_dir / "worktrees" / repo_dir / f"pr-{pr_number}"
+
+
+def _cleanup_issue_worktrees(
+    config: RunnerConfig, repo_cfg: RepoConfig, issue_state: IssueRunState
+) -> int:
+    """Remove the issue worktree and any per-PR worktrees associated with a stack."""
+    candidates: list[Path] = []
+    if issue_state.worktree_path:
+        candidates.append(Path(issue_state.worktree_path))
+    else:
+        candidates.append(_worktree_path(config, repo_cfg, issue_state.parent_issue))
+    for entry in issue_state.stack:
+        candidates.append(_pr_worktree_path(config, repo_cfg, entry.pr_number))
+
+    removed = 0
+    seen: set[Path] = set()
+    for wt_dir in candidates:
+        resolved = wt_dir.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if wt_dir.exists():
+            remove_worktree(repo_cfg.local_path, wt_dir)
+            removed += 1
+    return removed
 
 
 def _prepare_pr_worktree(
@@ -171,12 +207,7 @@ def _prepare_pr_worktree(
         parent_num = issue_state.parent_issue
         sub_num = issue_state.stack[stack_idx].sub_issue_number
 
-    worktree_dir = (
-        config.data_dir
-        / "worktrees"
-        / repo_cfg.repo.replace("/", "__")
-        / f"pr-{pr.number}"
-    )
+    worktree_dir = _pr_worktree_path(config, repo_cfg, pr.number)
     ensure_worktree(
         repo_root=repo_cfg.local_path,
         worktree_dir=worktree_dir,
@@ -499,15 +530,26 @@ def run_issue_pipeline(
             elif resume:
                 pr = gh.find_pr_by_head(repo_cfg.repo, branch_name)
 
-            if pr is not None and not pr.is_draft and (
-                existing_entry is None or existing_entry.status == "ready"
-            ):
+            is_already_done = pr is not None and (
+                pr.state.upper() == "MERGED"
+                or (
+                    not pr.is_draft
+                    and (
+                        existing_entry is None
+                        or existing_entry.status in {"ready", "merged"}
+                    )
+                )
+            )
+            if is_already_done:
+                assert pr is not None
+                is_merged = pr.state.upper() == "MERGED"
                 LOG.info(
-                    "Phase 3/3 [%d/%d]: PR #%s for #%s is already ready — skipping.",
+                    "Phase 3/3 [%d/%d]: PR #%s for #%s is already %s — skipping.",
                     idx,
                     len(tickets),
                     pr.number,
                     sub_num,
+                    "merged" if is_merged else "ready",
                 )
                 if existing_entry is None:
                     run_state.stack.append(
@@ -518,12 +560,15 @@ def run_issue_pipeline(
                             base_branch=pr.base_ref,
                             pr_number=pr.number,
                             pr_url=pr.url,
-                            status="ready",
+                            status="merged" if is_merged else "ready",
                         )
                     )
                     state_store.save_issue(run_state)
-                base_branch = pr.head_ref
-                base_ref = f"origin/{pr.head_ref}"
+                elif is_merged and existing_entry.status != "merged":
+                    existing_entry.status = "merged"
+                    state_store.save_issue(run_state)
+                base_branch = pr.base_ref if is_merged else pr.head_ref
+                base_ref = f"origin/{base_branch}"
                 continue
 
             if pr is not None:
@@ -679,6 +724,13 @@ def run_issue_pipeline(
                     f"{config.max_review_rounds} review rounds.\n\n{stack_md}"
                 ),
             )
+            LOG.info(
+                "Paused %s#%s (status=needs_human): %d/%d stacked PR(s) created; awaiting human input.",
+                repo_cfg.repo,
+                issue_number,
+                len(run_state.stack),
+                len(tickets),
+            )
             if config.notify_macos:
                 notify_macos(
                     f"agy-runner: Needs input ({repo_cfg.repo}#{issue_number})",
@@ -702,6 +754,14 @@ def run_issue_pipeline(
                     f"{stack_md}\n\n"
                     f"Ask questions or request tweaks on any PR by commenting `{repo_cfg.pr_chat_trigger} <your question>`."
                 ),
+            )
+            pr_refs = ", ".join(f"#{entry.pr_number}" for entry in run_state.stack)
+            LOG.info(
+                "Finished %s#%s (status=ready): %d stacked PR(s) passed full-code-review and are ready to merge (%s).",
+                repo_cfg.repo,
+                issue_number,
+                len(run_state.stack),
+                pr_refs,
             )
             if config.notify_macos:
                 notify_macos(
@@ -858,3 +918,185 @@ def handle_pr_comment(
             f"agy-runner: Replied on {repo_cfg.repo} PR #{pr.number}",
             "Changes pushed." if pushed_edits else "Answered your question.",
         )
+
+
+def _all_planned_tickets_built(issue_state: IssueRunState) -> bool:
+    if not issue_state.stack:
+        return False
+    if issue_state.tickets:
+        return len(issue_state.stack) >= len(issue_state.tickets)
+    return issue_state.status == "ready"
+
+
+def reconcile_merged_stacks(
+    *,
+    config: RunnerConfig,
+    repo_cfg: RepoConfig,
+    gh: GitHubClient,
+    state_store: StateStore,
+    open_pr_numbers: set[int] | None = None,
+    active_chat_keys: set[str] | None = None,
+    dry_run: bool = False,
+) -> list[IssueRunState]:
+    """Detect merged/closed PRs on tracked stacks, finalize parent issues, and clean up worktrees."""
+    finalized: list[IssueRunState] = []
+    for issue_state in state_store.list_issues(repo_cfg.repo):
+        if issue_state.status not in {"ready", "needs_human"} or not issue_state.stack:
+            continue
+
+        chat_key = f"{repo_cfg.repo.lower()}#stack-{issue_state.parent_issue}"
+        if active_chat_keys and chat_key in active_chat_keys:
+            continue
+
+        state_changed = False
+        newly_merged_prs: list[int] = []
+        for entry in issue_state.stack:
+            if entry.status in {"merged", "closed"}:
+                continue
+            if open_pr_numbers is not None and entry.pr_number in open_pr_numbers:
+                continue
+            try:
+                pr = gh.get_pr(repo_cfg.repo, entry.pr_number)
+            except Exception:
+                LOG.exception(
+                    "Failed checking merge status for %s PR #%s",
+                    repo_cfg.repo,
+                    entry.pr_number,
+                )
+                continue
+
+            pr_state = pr.state.upper()
+            if pr_state == "MERGED":
+                entry.status = "merged"
+                state_changed = True
+                newly_merged_prs.append(entry.pr_number)
+                LOG.info(
+                    "Detected merged PR #%s for %s#%s (%s).",
+                    entry.pr_number,
+                    repo_cfg.repo,
+                    issue_state.parent_issue,
+                    entry.title,
+                )
+            elif pr_state == "CLOSED":
+                entry.status = "closed"
+                state_changed = True
+                LOG.info(
+                    "Detected closed (unmerged) PR #%s for %s#%s (%s).",
+                    entry.pr_number,
+                    repo_cfg.repo,
+                    issue_state.parent_issue,
+                    entry.title,
+                )
+
+        all_merged = all(entry.status == "merged" for entry in issue_state.stack)
+        all_terminal = all(
+            entry.status in {"merged", "closed"} for entry in issue_state.stack
+        )
+        stack_complete = all_merged and _all_planned_tickets_built(issue_state)
+
+        if dry_run:
+            if stack_complete:
+                LOG.info(
+                    "[dry-run] Would mark %s#%s completed (all %d PR(s) merged), close issue, and clean up worktrees.",
+                    repo_cfg.repo,
+                    issue_state.parent_issue,
+                    len(issue_state.stack),
+                )
+            elif all_terminal and not all_merged:
+                LOG.info(
+                    "[dry-run] Would mark %s#%s closed (PR stack closed without all PRs merged) and clean up worktrees.",
+                    repo_cfg.repo,
+                    issue_state.parent_issue,
+                )
+            continue
+
+        if state_changed and not all_terminal:
+            state_store.save_issue(issue_state)
+            if newly_merged_prs:
+                _sync_stack_tables(
+                    gh, repo_cfg.repo, issue_state.parent_issue, issue_state.stack
+                )
+            continue
+
+        if stack_complete:
+            stack_md = render_stack_table(
+                parent_issue=issue_state.parent_issue, stack=issue_state.stack
+            )
+            try:
+                gh.close_issue(
+                    repo_cfg.repo, issue_state.parent_issue, reason="completed"
+                )
+                gh.comment_on_issue(
+                    repo_cfg.repo,
+                    issue_state.parent_issue,
+                    (
+                        f"{BOT_MARKER}\n"
+                        f"All **{len(issue_state.stack)}** stacked PR(s) for "
+                        f"#{issue_state.parent_issue} have been merged — automation complete!\n\n"
+                        f"{stack_md}\n\n"
+                        "Closed this issue and cleaned up local worktree(s)."
+                    ),
+                )
+            except Exception:
+                LOG.exception(
+                    "Failed finalizing merged stack on GitHub for %s#%s; will retry on next poll.",
+                    repo_cfg.repo,
+                    issue_state.parent_issue,
+                )
+                if state_changed:
+                    state_store.save_issue(issue_state)
+                continue
+
+            try:
+                gh.update_issue_labels(
+                    repo_cfg.repo,
+                    issue_state.parent_issue,
+                    remove=[
+                        repo_cfg.done_label,
+                        repo_cfg.in_progress_label,
+                        repo_cfg.needs_human_label,
+                    ],
+                )
+            except Exception:
+                LOG.warning(
+                    "Failed removing runner labels from completed issue %s#%s",
+                    repo_cfg.repo,
+                    issue_state.parent_issue,
+                    exc_info=True,
+                )
+
+            removed_wt = _cleanup_issue_worktrees(config, repo_cfg, issue_state)
+            issue_state.status = "completed"
+            state_store.save_issue(issue_state)
+            pr_refs = ", ".join(f"#{entry.pr_number}" for entry in issue_state.stack)
+            LOG.info(
+                "Automation complete for %s#%s: all %d stacked PR(s) merged (%s). "
+                "Closed issue and cleaned up %d worktree(s).",
+                repo_cfg.repo,
+                issue_state.parent_issue,
+                len(issue_state.stack),
+                pr_refs,
+                removed_wt,
+            )
+            if config.notify_macos:
+                notify_macos(
+                    f"agy-runner: Completed ({repo_cfg.repo}#{issue_state.parent_issue})",
+                    f"All {len(issue_state.stack)} stacked PR(s) merged. Issue closed.",
+                )
+            finalized.append(issue_state)
+        elif all_terminal and not all_merged:
+            removed_wt = _cleanup_issue_worktrees(config, repo_cfg, issue_state)
+            issue_state.status = "closed"
+            state_store.save_issue(issue_state)
+            LOG.info(
+                "Stopped tracking %s#%s (status=closed): PR stack closed without all PRs merged. "
+                "Cleaned up %d worktree(s).",
+                repo_cfg.repo,
+                issue_state.parent_issue,
+                removed_wt,
+            )
+            finalized.append(issue_state)
+        elif state_changed:
+            state_store.save_issue(issue_state)
+
+    return finalized

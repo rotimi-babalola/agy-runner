@@ -26,6 +26,7 @@ from agy_runner.pipeline import (
     handle_pr_comment,
     matches_chat_trigger,
     parse_tickets_from_issue_comments,
+    reconcile_merged_stacks,
     render_stack_table,
     run_issue_pipeline,
     upsert_stack_table,
@@ -854,6 +855,336 @@ class TestParallelWatcherAndLocking(unittest.TestCase):
             self.assertTrue(backup.exists())
             self.assertEqual(backup.read_text(encoding="utf-8"), "{not valid json")
             self.assertTrue(StateStore(state_path).is_comment_handled("alice/app", "issue:3"))
+
+
+class TestPostMergeCompletion(unittest.TestCase):
+    def _make_config(self, tmp: Path) -> tuple[RunnerConfig, RepoConfig]:
+        repo_cfg = RepoConfig(repo="alice/app", local_path=tmp)
+        cfg = RunnerConfig(
+            allowed_authors=("alice",),
+            repos=(repo_cfg,),
+            agy=AgyConfig(skills_dir=tmp),
+            data_dir=tmp / "data",
+            notify_macos=False,
+        )
+        return cfg, repo_cfg
+
+    @patch("agy_runner.pipeline.remove_worktree")
+    def test_reconcile_tracks_partial_merge_then_completes_closes_and_cleans_worktrees(
+        self, mock_remove_wt: MagicMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, repo_cfg = self._make_config(tmp)
+            store = StateStore(tmp / "state.json")
+
+            issue_wt = cfg.data_dir / "worktrees" / "alice__app" / "issue-10"
+            pr50_wt = cfg.data_dir / "worktrees" / "alice__app" / "pr-50"
+            issue_wt.mkdir(parents=True)
+            pr50_wt.mkdir(parents=True)
+
+            store.save_issue(
+                IssueRunState(
+                    repo="alice/app",
+                    parent_issue=10,
+                    status="ready",
+                    worktree_path=str(issue_wt),
+                    tickets=[
+                        {"number": 11, "title": "Slice 1"},
+                        {"number": 12, "title": "Slice 2"},
+                    ],
+                    stack=[
+                        StackEntry(11, "Slice 1", "ai/issue-10-01", "main", 50, "https://x/50", "ready", 5),
+                        StackEntry(12, "Slice 2", "ai/issue-10-02", "ai/issue-10-01", 51, "https://x/51", "ready", 4),
+                    ],
+                )
+            )
+
+            gh = MagicMock()
+
+            # 1. Both PRs still open -> zero extra gh.get_pr calls.
+            res1 = reconcile_merged_stacks(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                gh=gh,
+                state_store=store,
+                open_pr_numbers={50, 51},
+            )
+            self.assertEqual(res1, [])
+            gh.get_pr.assert_not_called()
+            gh.close_issue.assert_not_called()
+
+            # 2. PR #50 merged while PR #51 stays open -> marks #50 merged & syncs #51 table.
+            pr50_merged = GitHubPR(50, "PR 50", "body", "https://x/50", "ai/issue-10-01", "main", False, "MERGED")
+            pr51_open = GitHubPR(51, "PR 51", "body", "https://x/51", "ai/issue-10-02", "ai/issue-10-01", False, "OPEN")
+            gh.get_pr.side_effect = lambda _repo, num: pr50_merged if num == 50 else pr51_open
+
+            with self.assertLogs("agy_runner.pipeline", level="INFO") as cm_partial:
+                res2 = reconcile_merged_stacks(
+                    config=cfg,
+                    repo_cfg=repo_cfg,
+                    gh=gh,
+                    state_store=store,
+                    open_pr_numbers={51},
+                )
+            self.assertEqual(res2, [])
+            self.assertTrue(any("Detected merged PR #50" in line for line in cm_partial.output))
+            gh.close_issue.assert_not_called()
+            mock_remove_wt.assert_not_called()
+            gh.update_pr_body.assert_called_once()
+            self.assertIn("| merged |", gh.update_pr_body.call_args.args[2])
+
+            mid_state = store.get_issue("alice/app", 10)
+            assert mid_state is not None
+            self.assertEqual(mid_state.status, "ready")
+            self.assertEqual(mid_state.stack[0].status, "merged")
+            self.assertEqual(mid_state.stack[1].status, "ready")
+
+            # 3. PR #51 merged -> completes issue, closes it, comments, cleans up worktrees.
+            gh.reset_mock()
+            pr51_merged = GitHubPR(51, "PR 51", "body", "https://x/51", "ai/issue-10-02", "main", False, "MERGED")
+            gh.get_pr.side_effect = lambda _repo, num: pr51_merged
+
+            with self.assertLogs("agy_runner.pipeline", level="INFO") as cm_done:
+                res3 = reconcile_merged_stacks(
+                    config=cfg,
+                    repo_cfg=repo_cfg,
+                    gh=gh,
+                    state_store=store,
+                    open_pr_numbers=set(),
+                )
+            self.assertEqual(len(res3), 1)
+            self.assertEqual(res3[0].status, "completed")
+            # Only PR #51 should be fetched (PR #50 was already recorded as merged).
+            gh.get_pr.assert_called_once_with("alice/app", 51)
+            gh.close_issue.assert_called_once_with("alice/app", 10, reason="completed")
+            gh.comment_on_issue.assert_called_once()
+            comment_body = gh.comment_on_issue.call_args.args[2]
+            self.assertIn(BOT_MARKER, comment_body)
+            self.assertIn("automation complete", comment_body)
+            self.assertEqual(comment_body.count("| merged |"), 2)
+            gh.update_issue_labels.assert_called_once_with(
+                "alice/app",
+                10,
+                remove=["ai-ready-for-review", "ai-in-progress", "ai-needs-human"],
+            )
+            removed_paths = {call.args[1] for call in mock_remove_wt.call_args_list}
+            self.assertEqual(removed_paths, {issue_wt, pr50_wt})
+            self.assertTrue(
+                any("Automation complete for alice/app#10" in line for line in cm_done.output)
+            )
+
+            # 4. Subsequent poll ticks ignore already-completed issues.
+            gh.reset_mock()
+            res4 = reconcile_merged_stacks(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                gh=gh,
+                state_store=store,
+                open_pr_numbers=set(),
+            )
+            self.assertEqual(res4, [])
+            gh.get_pr.assert_not_called()
+
+    @patch("agy_runner.pipeline.remove_worktree")
+    def test_reconcile_closed_unmerged_stack_cleans_up_without_closing_issue(
+        self, mock_remove_wt: MagicMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, repo_cfg = self._make_config(tmp)
+            store = StateStore(tmp / "state.json")
+
+            issue_wt = cfg.data_dir / "worktrees" / "alice__app" / "issue-10"
+            issue_wt.mkdir(parents=True)
+            store.save_issue(
+                IssueRunState(
+                    repo="alice/app",
+                    parent_issue=10,
+                    status="ready",
+                    worktree_path=str(issue_wt),
+                    tickets=[{"number": 11, "title": "Slice 1"}, {"number": 12, "title": "Slice 2"}],
+                    stack=[
+                        StackEntry(11, "Slice 1", "b1", "main", 50, "https://x/50", "ready", 5),
+                        StackEntry(12, "Slice 2", "b2", "b1", 51, "https://x/51", "ready", 5),
+                    ],
+                )
+            )
+
+            gh = MagicMock()
+            gh.get_pr.side_effect = lambda _repo, num: GitHubPR(
+                num, f"PR {num}", "body", f"https://x/{num}", f"b{num}", "main", False,
+                "MERGED" if num == 50 else "CLOSED",
+            )
+
+            res = reconcile_merged_stacks(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                gh=gh,
+                state_store=store,
+                open_pr_numbers=set(),
+            )
+            self.assertEqual(len(res), 1)
+            self.assertEqual(res[0].status, "closed")
+            gh.close_issue.assert_not_called()
+            gh.comment_on_issue.assert_not_called()
+            mock_remove_wt.assert_called_once_with(repo_cfg.local_path, issue_wt)
+
+    @patch("agy_runner.pipeline.remove_worktree")
+    def test_reconcile_partial_needs_human_stack_does_not_close_parent_issue(
+        self, mock_remove_wt: MagicMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, repo_cfg = self._make_config(tmp)
+            store = StateStore(tmp / "state.json")
+
+            store.save_issue(
+                IssueRunState(
+                    repo="alice/app",
+                    parent_issue=10,
+                    status="needs_human",
+                    tickets=[{"number": 11, "title": "Slice 1"}, {"number": 12, "title": "Slice 2"}],
+                    stack=[
+                        StackEntry(11, "Slice 1", "b1", "main", 50, "https://x/50", "needs_human", 2),
+                    ],
+                )
+            )
+
+            gh = MagicMock()
+            gh.get_pr.return_value = GitHubPR(50, "PR 50", "body", "https://x/50", "b1", "main", False, "MERGED")
+
+            res = reconcile_merged_stacks(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                gh=gh,
+                state_store=store,
+                open_pr_numbers=set(),
+            )
+            self.assertEqual(res, [])
+            saved = store.get_issue("alice/app", 10)
+            assert saved is not None
+            self.assertEqual(saved.status, "needs_human")
+            self.assertEqual(saved.stack[0].status, "merged")
+            gh.close_issue.assert_not_called()
+            mock_remove_wt.assert_not_called()
+
+    @patch("agy_runner.pipeline.remove_worktree")
+    def test_poll_once_detects_merged_stack_and_dry_run_is_readonly(
+        self, mock_remove_wt: MagicMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, repo_cfg = self._make_config(tmp)
+            store = StateStore(tmp / "state.json")
+
+            issue_wt = cfg.data_dir / "worktrees" / "alice__app" / "issue-10"
+            issue_wt.mkdir(parents=True)
+            store.save_issue(
+                IssueRunState(
+                    repo="alice/app",
+                    parent_issue=10,
+                    status="ready",
+                    worktree_path=str(issue_wt),
+                    tickets=[{"number": 11, "title": "Slice 1"}],
+                    stack=[
+                        StackEntry(11, "Slice 1", "b1", "main", 50, "https://x/50", "ready", 5),
+                    ],
+                )
+            )
+
+            gh = MagicMock()
+            gh.list_open_prs_by_label.return_value = []
+            gh.list_labeled_issues.return_value = []
+            gh.get_pr.return_value = GitHubPR(50, "PR 50", "body", "https://x/50", "b1", "main", False, "MERGED")
+
+            # Dry-run should not mutate state, GitHub, or worktrees.
+            poll_once(config=cfg, gh=gh, agy=MagicMock(), state_store=store, dry_run=True)
+            gh.close_issue.assert_not_called()
+            mock_remove_wt.assert_not_called()
+            saved_dry = store.get_issue("alice/app", 10)
+            assert saved_dry is not None
+            self.assertEqual(saved_dry.status, "ready")
+
+            # Real poll_once completes and closes the issue.
+            poll_once(config=cfg, gh=gh, agy=MagicMock(), state_store=store, dry_run=False)
+            gh.close_issue.assert_called_once_with("alice/app", 10, reason="completed")
+            mock_remove_wt.assert_called_once_with(repo_cfg.local_path, issue_wt)
+            saved_done = store.get_issue("alice/app", 10)
+            assert saved_done is not None
+            self.assertEqual(saved_done.status, "completed")
+
+    @patch("agy_runner.pipeline.push_branch")
+    @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
+    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pipeline.checkout_branch")
+    @patch("agy_runner.pipeline.ensure_worktree")
+    def test_resume_skips_already_merged_pr_and_logs_pipeline_completion(
+        self,
+        _mock_wt: MagicMock,
+        mock_checkout: MagicMock,
+        _mock_uncommitted: MagicMock,
+        _mock_ahead: MagicMock,
+        _mock_push: MagicMock,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            cfg, repo_cfg = self._make_config(tmp)
+            store = StateStore(tmp / "state.json")
+
+            store.save_issue(
+                IssueRunState(
+                    repo="alice/app",
+                    parent_issue=10,
+                    status="needs_human",
+                    tickets=[
+                        {"number": 11, "title": "Slice 1", "slug": "slice-1"},
+                        {"number": 12, "title": "Slice 2", "slug": "slice-2"},
+                    ],
+                    stack=[
+                        StackEntry(11, "Slice 1", "ai/issue-10-01-slice-1", "main", 50, "https://x/50", "merged", 4),
+                    ],
+                )
+            )
+
+            gh = MagicMock()
+            gh.get_issue.return_value = GitHubIssue(
+                number=10,
+                title="Add exports",
+                body="Spec",
+                url="https://github.com/alice/app/issues/10",
+                author="alice",
+                labels=("ai-needs-human",),
+            )
+            pr50 = GitHubPR(50, "[1/2] Slice 1", "body", "https://x/50", "ai/issue-10-01-slice-1", "main", False, "MERGED")
+            pr51 = GitHubPR(51, "[2/2] Slice 2", "body", "https://x/51", "ai/issue-10-02-slice-2", "main", True, "OPEN")
+            gh.get_pr.side_effect = lambda _repo, num: pr50 if num == 50 else pr51
+            gh.find_pr_by_head.return_value = None
+            gh.create_draft_pr.return_value = pr51
+
+            agy = MagicMock()
+            agy.run_prompt.side_effect = [
+                AgyResult("impl2", None, "c1", 1.0, {}),
+                AgyResult("r1", {"overall_score": 5, "merged_verdict": "Pass", "blocking_summary": "None", "review_markdown": "Clean"}, "c2", 1.0, {}),
+            ]
+
+            with self.assertLogs("agy_runner.pipeline", level="INFO") as cm:
+                result = run_issue_pipeline(
+                    config=cfg,
+                    repo_cfg=repo_cfg,
+                    issue_number=10,
+                    gh=gh,
+                    agy=agy,
+                    state_store=store,
+                    resume=True,
+                )
+
+            self.assertEqual(result.status, "ready")
+            # Ticket #12 must branch off origin/main (pr50.base_ref) because PR #50 is already merged!
+            self.assertEqual(mock_checkout.call_args.kwargs["base_ref"], "origin/main")
+            self.assertTrue(
+                any("Finished alice/app#10 (status=ready)" in line for line in cm.output)
+            )
 
 
 if __name__ == "__main__":

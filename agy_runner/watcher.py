@@ -16,6 +16,7 @@ from .pipeline import (
     BOT_MARKER,
     handle_pr_comment,
     matches_chat_trigger,
+    reconcile_merged_stacks,
     run_issue_pipeline,
 )
 from .state import StateStore
@@ -53,6 +54,10 @@ class _KeyedPool:
     def active_count(self) -> int:
         with self._lock:
             return len(self._active)
+
+    def active_keys(self) -> set[str]:
+        with self._lock:
+            return set(self._active.keys())
 
     def try_submit(self, key: str, fn: Callable[[], None]) -> int | None:
         """Submit `fn` if `key` is idle and capacity permits; return new active count."""
@@ -116,10 +121,13 @@ class ParallelWatcher:
         )
 
     def poll_tick(self) -> None:
-        """Run one non-blocking poll pass across PR comments and labeled issues."""
-        # 1. Dispatch PR Q&A comments first on their own pool so they never wait behind builds
+        """Run one non-blocking poll pass across PR comments, merged stacks, and labeled issues."""
+        # 1. Dispatch PR Q&A comments first on their own pool so they never wait behind builds,
+        #    and reconcile merged/closed stacked PRs using the same open-PR snapshot.
         for repo_cfg in self.config.repos:
-            self._dispatch_pr_comments(repo_cfg)
+            open_pr_numbers = self._dispatch_pr_comments(repo_cfg)
+            if open_pr_numbers is not None:
+                self._reconcile_merged_stacks(repo_cfg, open_pr_numbers)
 
         # 2. Dispatch labeled issues across idle repos in round-robin order
         repos = self.config.repos
@@ -157,12 +165,12 @@ class ParallelWatcher:
             return f"{repo.lower()}#stack-{issue_state.parent_issue}"
         return f"{repo.lower()}#pr-{pr_number}"
 
-    def _dispatch_pr_comments(self, repo_cfg: RepoConfig) -> None:
+    def _dispatch_pr_comments(self, repo_cfg: RepoConfig) -> set[int] | None:
         try:
             prs = self.gh.list_open_prs_by_label(repo_cfg.repo, repo_cfg.pr_label)
         except Exception:
             LOG.exception("Failed listing PRs for %s", repo_cfg.repo)
-            return
+            return None
 
         grouped: dict[str, list[tuple[GitHubPR, list[GitHubComment]]]] = {}
         for pr in prs:
@@ -196,6 +204,23 @@ class ParallelWatcher:
                     rc, batches
                 ),
             )
+        return {pr.number for pr in prs}
+
+    def _reconcile_merged_stacks(
+        self, repo_cfg: RepoConfig, open_pr_numbers: set[int]
+    ) -> None:
+        try:
+            reconcile_merged_stacks(
+                config=self.config,
+                repo_cfg=repo_cfg,
+                gh=self.gh,
+                state_store=self.state_store,
+                open_pr_numbers=open_pr_numbers,
+                active_chat_keys=self._chats.active_keys(),
+                dry_run=self.dry_run,
+            )
+        except Exception:
+            LOG.exception("Failed reconciling merged stacks for %s", repo_cfg.repo)
 
     def _run_chat_worker(
         self,

@@ -171,6 +171,21 @@ class GitHubClient:
             input_text=body,
         )
 
+    def close_issue(
+        self, repo: str, issue_number: int, *, reason: str = "completed"
+    ) -> None:
+        self._run(
+            [
+                "issue",
+                "close",
+                str(issue_number),
+                "--repo",
+                repo,
+                "--reason",
+                reason,
+            ]
+        )
+
     def create_draft_pr(
         self,
         *,

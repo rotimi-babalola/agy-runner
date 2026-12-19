@@ -32,7 +32,7 @@ class StackEntry:
     base_branch: str
     pr_number: int
     pr_url: str
-    status: str  # "draft" | "ready" | "needs_human"
+    status: str  # "draft" | "ready" | "needs_human" | "merged" | "closed"
     last_score: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -67,7 +67,7 @@ class IssueRunState:
 
     repo: str
     parent_issue: int
-    status: str  # "running" | "ready" | "needs_human" | "failed"
+    status: str  # "running" | "ready" | "needs_human" | "failed" | "completed" | "closed"
     worktree_path: str | None = None
     tickets: list[dict[str, Any]] = field(default_factory=list)
     stack: list[StackEntry] = field(default_factory=list)
@@ -212,6 +212,21 @@ class StateStore:
             data["issues"][self._issue_key(state.repo, state.parent_issue)] = (
                 state.to_dict()
             )
+
+    def list_issues(self, repo: str | None = None) -> list[IssueRunState]:
+        """Return tracked issue states, optionally filtered by repository slug."""
+        repo_lower = repo.lower() if repo is not None else None
+        with self._locked_data(write=False) as data:
+            results: list[IssueRunState] = []
+            for raw in data["issues"].values():
+                if (
+                    repo_lower is not None
+                    and str(raw.get("repo", "")).lower() != repo_lower
+                ):
+                    continue
+                results.append(IssueRunState.from_dict(raw))
+            results.sort(key=lambda item: (item.repo.lower(), item.parent_issue))
+            return results
 
     def find_stack_for_pr(
         self, repo: str, pr_number: int
