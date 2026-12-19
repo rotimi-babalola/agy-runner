@@ -5,10 +5,41 @@ from __future__ import annotations
 import json
 import logging
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Any
 
 LOG = logging.getLogger(__name__)
+
+_TRANSIENT_ERROR_MARKERS = (
+    "connection reset by peer",
+    "unexpected eof",
+    ": eof",
+    "broken pipe",
+    "tls handshake timeout",
+    "i/o timeout",
+    "context deadline exceeded",
+    "connection timed out",
+    "connection refused",
+    "no such host",
+    "temporary failure in name resolution",
+    "server closed idle connection",
+    "stream error",
+    "http 500",
+    "http 502",
+    "http 503",
+    "http 504",
+    "bad gateway",
+    "service unavailable",
+    "gateway timeout",
+    "internal server error",
+)
+
+
+def is_transient_github_error(stderr: str) -> bool:
+    """Return True when `gh` stderr indicates a transient network or 5xx failure."""
+    lowered = stderr.lower()
+    return any(marker in lowered for marker in _TRANSIENT_ERROR_MARKERS)
 
 
 class GitHubError(RuntimeError):
@@ -53,22 +84,62 @@ class GitHubPR:
 class GitHubClient:
     """Runs GitHub operations via the authenticated local `gh` CLI."""
 
-    def _run(self, args: list[str], *, input_text: str | None = None) -> str:
+    def __init__(
+        self,
+        *,
+        max_retries: int = 2,
+        retry_backoff_seconds: float = 1.0,
+    ) -> None:
+        self.max_retries = max(0, max_retries)
+        self.retry_backoff_seconds = max(0.0, retry_backoff_seconds)
+
+    def _run(
+        self,
+        args: list[str],
+        *,
+        input_text: str | None = None,
+        retry: bool = False,
+    ) -> str:
         cmd = ["gh", *args]
-        LOG.debug("Running: %s", " ".join(cmd))
-        proc = subprocess.run(
-            cmd,
-            input=input_text,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if proc.returncode != 0:
-            raise GitHubError(
-                f"`gh {' '.join(args[:4])}` failed (exit {proc.returncode}): "
-                f"{proc.stderr.strip()}"
+        max_attempts = (1 + self.max_retries) if retry else 1
+        cmd_preview = " ".join(args[:4])
+
+        for attempt in range(max_attempts):
+            LOG.debug("Running: %s", " ".join(cmd))
+            proc = subprocess.run(
+                cmd,
+                input=input_text,
+                capture_output=True,
+                text=True,
+                check=False,
             )
-        return proc.stdout
+            if proc.returncode == 0:
+                return proc.stdout
+
+            stderr = proc.stderr.strip()
+            if (
+                retry
+                and attempt < max_attempts - 1
+                and is_transient_github_error(stderr)
+            ):
+                delay = self.retry_backoff_seconds * (2**attempt)
+                LOG.warning(
+                    "Transient GitHub error on `gh %s` (attempt %d/%d); retrying in %.1fs: %s",
+                    cmd_preview,
+                    attempt + 1,
+                    max_attempts,
+                    delay,
+                    stderr,
+                )
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+
+            raise GitHubError(
+                f"`gh {cmd_preview}` failed (exit {proc.returncode}): {stderr}"
+            )
+
+        raise GitHubError(f"`gh {cmd_preview}` failed after {max_attempts} attempts.")
 
     def list_labeled_issues(self, repo: str, label: str) -> list[GitHubIssue]:
         out = self._run(
@@ -85,7 +156,8 @@ class GitHubClient:
                 "number,title,body,url,author,labels",
                 "--limit",
                 "20",
-            ]
+            ],
+            retry=True,
         )
         items = json.loads(out or "[]")
         return [
@@ -110,7 +182,8 @@ class GitHubClient:
                 repo,
                 "--json",
                 "number,title,body,url,author,labels,comments",
-            ]
+            ],
+            retry=True,
         )
         i = json.loads(out)
         return GitHubIssue(
@@ -138,7 +211,8 @@ class GitHubClient:
                 "--description",
                 description,
                 "--force",
-            ]
+            ],
+            retry=True,
         )
 
     def update_issue_labels(
@@ -155,7 +229,7 @@ class GitHubClient:
         for lbl in remove or []:
             args.extend(["--remove-label", lbl])
         if len(args) > 5:
-            self._run(args)
+            self._run(args, retry=True)
 
     def comment_on_issue(self, repo: str, issue_number: int, body: str) -> None:
         self._run(
@@ -183,7 +257,8 @@ class GitHubClient:
                 repo,
                 "--reason",
                 reason,
-            ]
+            ],
+            retry=True,
         )
 
     def create_draft_pr(
@@ -226,7 +301,8 @@ class GitHubClient:
                 repo,
                 "--json",
                 "number,title,body,url,headRefName,baseRefName,isDraft,state",
-            ]
+            ],
+            retry=True,
         )
         p = json.loads(out)
         return GitHubPR(
@@ -256,7 +332,8 @@ class GitHubClient:
                 "number,title,body,url,headRefName,baseRefName,isDraft,state",
                 "--limit",
                 "1",
-            ]
+            ],
+            retry=True,
         )
         items = json.loads(out or "[]")
         if not items:
@@ -285,14 +362,16 @@ class GitHubClient:
                 "-",
             ],
             input_text=body,
+            retry=True,
         )
 
     def mark_pr_ready(self, repo: str, pr_number: int) -> None:
-        self._run(["pr", "ready", str(pr_number), "--repo", repo])
+        self._run(["pr", "ready", str(pr_number), "--repo", repo], retry=True)
 
     def add_pr_label(self, repo: str, pr_number: int, label: str) -> None:
         self._run(
-            ["pr", "edit", str(pr_number), "--repo", repo, "--add-label", label]
+            ["pr", "edit", str(pr_number), "--repo", repo, "--add-label", label],
+            retry=True,
         )
 
     def comment_on_pr(self, repo: str, pr_number: int, body: str) -> None:
@@ -324,7 +403,8 @@ class GitHubClient:
                 "number,title,body,url,headRefName,baseRefName,isDraft,state",
                 "--limit",
                 "30",
-            ]
+            ],
+            retry=True,
         )
         items = json.loads(out or "[]")
         return [
@@ -346,7 +426,8 @@ class GitHubClient:
         comments: list[GitHubComment] = []
 
         issue_out = self._run(
-            ["api", f"repos/{repo}/issues/{pr_number}/comments", "--paginate"]
+            ["api", f"repos/{repo}/issues/{pr_number}/comments", "--paginate"],
+            retry=True,
         )
         for c in json.loads(issue_out or "[]"):
             comments.append(
@@ -361,7 +442,8 @@ class GitHubClient:
             )
 
         review_out = self._run(
-            ["api", f"repos/{repo}/pulls/{pr_number}/comments", "--paginate"]
+            ["api", f"repos/{repo}/pulls/{pr_number}/comments", "--paginate"],
+            retry=True,
         )
         for c in json.loads(review_out or "[]"):
             comments.append(

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import json
+import logging
 import subprocess
 import tempfile
 import threading
@@ -20,7 +22,16 @@ from agy_runner.git_ops import (
     ensure_worktree,
     push_branch,
 )
-from agy_runner.github import GitHubComment, GitHubIssue, GitHubPR
+from agy_runner.github import (
+    GitHubClient,
+    GitHubComment,
+    GitHubError,
+    GitHubIssue,
+    GitHubPR,
+    is_transient_github_error,
+)
+from agy_runner.logging_utils import PrettyFormatter, setup_logging
+from agy_runner.prompts import build_to_spec_prompt, build_to_tickets_prompt
 from agy_runner.pipeline import (
     BOT_MARKER,
     handle_pr_comment,
@@ -186,6 +197,208 @@ class TestAgyParser(unittest.TestCase):
         raw = json.dumps({"status": "ERROR", "error": "timeout"})
         with self.assertRaises(AgyRunError):
             parse_agy_json_output(raw)
+
+    def test_missing_structured_output_on_empty_response_includes_hint_and_stderr(self) -> None:
+        raw = json.dumps(
+            {
+                "conversation_id": "conv-abc",
+                "status": "SUCCESS",
+                "response": "",
+                "duration_seconds": 90.7,
+            }
+        )
+        with self.assertRaises(AgyRunError) as ctx:
+            parse_agy_json_output(
+                raw, expect_structured=True, stderr="permission warning on stderr"
+            )
+        msg = str(ctx.exception)
+        self.assertIn("conv=conv-abc", msg)
+        self.assertIn("headless mode", msg)
+        self.assertIn("transcript.jsonl", msg)
+        self.assertIn("permission warning on stderr", msg)
+
+    def test_prompts_steer_gh_away_from_command_substitution(self) -> None:
+        issue = GitHubIssue(
+            number=13,
+            title="Build App Shell",
+            body="Spec body",
+            url="https://github.com/alice/app/issues/13",
+            author="alice",
+            labels=("ai-build",),
+        )
+        spec_prompt = build_to_spec_prompt(
+            skills_dir=Path("/tmp/skills"), repo="alice/app", issue=issue
+        )
+        tickets_prompt = build_to_tickets_prompt(
+            skills_dir=Path("/tmp/skills"), repo="alice/app", parent_issue=issue
+        )
+        self.assertIn("--body-file /tmp/", spec_prompt)
+        self.assertIn("$(...)", spec_prompt)
+        self.assertIn("--body-file /tmp/", tickets_prompt)
+        self.assertIn("Do NOT use shell command substitution", tickets_prompt)
+        self.assertIn("Do NOT run mutating `gh api`", tickets_prompt)
+
+
+class TestGitHubRetriesAndPrettyLogs(unittest.TestCase):
+    def test_transient_error_classifier(self) -> None:
+        self.assertTrue(
+            is_transient_github_error(
+                'Post "https://api.github.com/graphql": read: connection reset by peer'
+            )
+        )
+        self.assertTrue(is_transient_github_error("HTTP 502: Bad Gateway"))
+        self.assertFalse(is_transient_github_error("HTTP 404: Not Found"))
+        self.assertFalse(is_transient_github_error("authentication required"))
+
+    @patch("agy_runner.github.time.sleep")
+    @patch("agy_runner.github.subprocess.run")
+    def test_read_calls_retry_transient_connection_reset(
+        self, mock_run: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                ["gh"], 1, stdout="", stderr="read: connection reset by peer"
+            ),
+            subprocess.CompletedProcess(
+                ["gh"],
+                0,
+                stdout=json.dumps(
+                    [
+                        {
+                            "number": 50,
+                            "title": "PR 50",
+                            "body": "Body",
+                            "url": "https://x/50",
+                            "headRefName": "b1",
+                            "baseRefName": "main",
+                            "isDraft": False,
+                            "state": "OPEN",
+                        }
+                    ]
+                ),
+                stderr="",
+            ),
+        ]
+        gh = GitHubClient(max_retries=2, retry_backoff_seconds=0.5)
+        with self.assertLogs("agy_runner.github", level="WARNING") as cm:
+            prs = gh.list_open_prs_by_label("alice/app", "ai-pr")
+
+        self.assertEqual(len(prs), 1)
+        self.assertEqual(prs[0].number, 50)
+        self.assertEqual(mock_run.call_count, 2)
+        mock_sleep.assert_called_once_with(0.5)
+        self.assertTrue(any("Transient GitHub error" in line for line in cm.output))
+
+    @patch("agy_runner.github.time.sleep")
+    @patch("agy_runner.github.subprocess.run")
+    def test_non_transient_errors_and_comments_do_not_retry(
+        self, mock_run: MagicMock, mock_sleep: MagicMock
+    ) -> None:
+        gh = GitHubClient(max_retries=2, retry_backoff_seconds=0.5)
+
+        # Non-transient error on read call should fail immediately.
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["gh"], 1, stdout="", stderr="HTTP 404: Not Found"
+        )
+        with self.assertRaises(GitHubError):
+            gh.list_open_prs_by_label("alice/app", "ai-pr")
+        self.assertEqual(mock_run.call_count, 1)
+        mock_sleep.assert_not_called()
+
+        # Non-idempotent comment write must NOT retry even on transient reset.
+        mock_run.reset_mock()
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["gh"], 1, stdout="", stderr="read: connection reset by peer"
+        )
+        with self.assertRaises(GitHubError):
+            gh.comment_on_issue("alice/app", 10, "hello")
+        self.assertEqual(mock_run.call_count, 1)
+        mock_sleep.assert_not_called()
+
+    def test_watcher_logs_warning_instead_of_traceback_on_github_poll_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo_cfg = RepoConfig(repo="alice/app", local_path=tmp)
+            cfg = RunnerConfig(
+                allowed_authors=("alice",),
+                repos=(repo_cfg,),
+                agy=AgyConfig(skills_dir=tmp),
+                data_dir=tmp / "data",
+                notify_macos=False,
+            )
+            gh = MagicMock()
+            gh.list_open_prs_by_label.side_effect = GitHubError(
+                "connection reset by peer"
+            )
+            gh.list_labeled_issues.side_effect = GitHubError(
+                "connection reset by peer"
+            )
+            watcher = ParallelWatcher(
+                config=cfg,
+                gh=gh,
+                agy=MagicMock(),
+                state_store=StateStore(tmp / "state.json"),
+            )
+            try:
+                with self.assertLogs("agy_runner.watcher", level="WARNING") as cm:
+                    watcher.poll_tick()
+                self.assertEqual(len(cm.records), 2)
+                self.assertTrue(
+                    all(rec.levelno == logging.WARNING and rec.exc_info is None for rec in cm.records)
+                )
+                self.assertTrue(any("Skipped PR poll" in line for line in cm.output))
+                self.assertTrue(any("Skipped issue poll" in line for line in cm.output))
+            finally:
+                watcher.shutdown()
+
+    def test_pretty_formatter_aligns_components_and_multiline_exceptions(self) -> None:
+        formatter = PrettyFormatter(use_color=False, include_date=True)
+        record = logging.LogRecord(
+            name="agy_runner.watcher",
+            level=logging.WARNING,
+            pathname=__file__,
+            lineno=1,
+            msg="First line\nSecond line",
+            args=(),
+            exc_info=None,
+        )
+        rendered = formatter.format(record)
+        lines = rendered.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("WARN   watcher  │ First line", lines[0])
+        self.assertTrue(lines[1].endswith("│ Second line"))
+        self.assertEqual(lines[0].index("│"), lines[1].index("│"))
+        self.assertNotIn("\033[", rendered)
+
+        # Verify color mode emits ANSI codes and setup_logging writes to given stream.
+        root = logging.getLogger()
+        prev_handlers = list(root.handlers)
+        prev_level = root.level
+        try:
+            buf = io.StringIO()
+            setup_logging(verbose=False, stream=buf, use_color=True)
+            logging.getLogger("agy_runner.git_ops").info("Synced branch")
+            out = buf.getvalue()
+            self.assertIn("\033[", out)
+            self.assertIn("git     ", out)
+            self.assertIn("Synced branch", out)
+
+            # Verify exception tracebacks also align under the vertical gutter.
+            buf_plain = io.StringIO()
+            setup_logging(verbose=False, stream=buf_plain, use_color=False)
+            try:
+                raise RuntimeError("boom")
+            except RuntimeError:
+                logging.getLogger("agy_runner.pipeline").exception("Step failed")
+            exc_lines = buf_plain.getvalue().splitlines()
+            self.assertGreater(len(exc_lines), 2)
+            gutter_col = exc_lines[0].index("│")
+            self.assertTrue(
+                all(line.index("│") == gutter_col for line in exc_lines)
+            )
+        finally:
+            root.handlers[:] = prev_handlers
+            root.setLevel(prev_level)
 
 
 class TestStackTableAndState(unittest.TestCase):

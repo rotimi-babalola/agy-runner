@@ -96,19 +96,11 @@ Because `agy -p` runs without an interactive terminal prompt, allow the test, `g
       "command(npm ci)",
       "command(npm install)",
       "command(pnpm install)",
-      "unsandboxed(npm ci)",
-      "unsandboxed(npm install)",
-      "unsandboxed(pnpm install)",
       "command(gh issue view)",
       "command(gh issue edit)",
       "command(gh issue create)",
       "command(gh pr view)",
-      "command(gh pr diff)",
-      "unsandboxed(gh issue view)",
-      "unsandboxed(gh issue edit)",
-      "unsandboxed(gh issue create)",
-      "unsandboxed(gh pr view)",
-      "unsandboxed(gh pr diff)"
+      "command(gh pr diff)"
     ],
     "deny": [
       "command(rm -rf)",

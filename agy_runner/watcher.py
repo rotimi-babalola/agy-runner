@@ -11,7 +11,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 
 from .agy import AgyClient
 from .config import RepoConfig, RunnerConfig
-from .github import GitHubClient, GitHubComment, GitHubPR
+from .github import GitHubClient, GitHubComment, GitHubError, GitHubPR
 from .pipeline import (
     BOT_MARKER,
     handle_pr_comment,
@@ -206,6 +206,13 @@ class ParallelWatcher:
     def _dispatch_pr_comments(self, repo_cfg: RepoConfig) -> set[int] | None:
         try:
             prs = self.gh.list_open_prs_by_label(repo_cfg.repo, repo_cfg.pr_label)
+        except GitHubError as exc:
+            LOG.warning(
+                "Skipped PR poll for %s (will retry next tick): %s",
+                repo_cfg.repo,
+                exc,
+            )
+            return None
         except Exception:
             LOG.exception("Failed listing PRs for %s", repo_cfg.repo)
             return None
@@ -218,6 +225,14 @@ class ParallelWatcher:
 
             try:
                 comments = self.gh.list_pr_comments(repo_cfg.repo, pr.number)
+            except GitHubError as exc:
+                LOG.warning(
+                    "Skipped comment poll for %s PR #%s (will retry next tick): %s",
+                    repo_cfg.repo,
+                    pr.number,
+                    exc,
+                )
+                continue
             except Exception:
                 LOG.exception(
                     "Failed listing comments for %s PR #%s", repo_cfg.repo, pr.number
@@ -292,6 +307,13 @@ class ParallelWatcher:
     def _dispatch_next_issue(self, repo_cfg: RepoConfig) -> None:
         try:
             issues = self.gh.list_labeled_issues(repo_cfg.repo, repo_cfg.trigger_label)
+        except GitHubError as exc:
+            LOG.warning(
+                "Skipped issue poll for %s (will retry next tick): %s",
+                repo_cfg.repo,
+                exc,
+            )
+            return
         except Exception:
             LOG.exception("Failed listing issues for %s", repo_cfg.repo)
             return

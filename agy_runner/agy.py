@@ -31,20 +31,35 @@ class AgyResult:
     raw_envelope: dict[str, Any]
 
 
+def _display_cwd(cwd: Path) -> str:
+    """Shorten worktree paths for cleaner log lines."""
+    parts = cwd.parts
+    if "worktrees" in parts:
+        idx = parts.index("worktrees")
+        tail = "/".join(parts[idx + 1 :])
+        if tail:
+            return tail
+    return str(cwd)
+
+
 def parse_agy_json_output(
-    stdout: str, expect_structured: bool = False
+    stdout: str, expect_structured: bool = False, *, stderr: str = ""
 ) -> AgyResult:
     """Parse `agy -p --output-format json` stdout, with resilient fallbacks."""
     text = stdout.strip()
     if not text:
-        raise AgyRunError("`agy -p` produced empty stdout.")
+        stderr_note = f"\nstderr preview: {stderr.strip()[:600]}" if stderr.strip() else ""
+        raise AgyRunError(f"`agy -p` produced empty stdout.{stderr_note}")
 
     # Some environments may emit non-JSON prefix lines before the final JSON object.
     envelope = _extract_json_object(text)
     if envelope is None:
         if expect_structured:
+            stderr_note = (
+                f"\nstderr preview: {stderr.strip()[:600]}" if stderr.strip() else ""
+            )
             raise AgyRunError(
-                f"Expected JSON output from `agy -p`, got:\n{text[:500]}"
+                f"Expected JSON output from `agy -p`, got:\n{text[:500]}{stderr_note}"
             )
         return AgyResult(
             response=text,
@@ -71,13 +86,25 @@ def parse_agy_json_output(
             structured = parsed
 
     if expect_structured and not isinstance(structured, dict):
+        conv_id = str(envelope.get("conversation_id") or "unknown")
         envelope_preview = json.dumps(envelope, ensure_ascii=False)[:600]
-        raise AgyRunError(
+        parts = [
             "Expected structured JSON object from `agy -p`, "
-            f"but `structured_output` was missing.\n"
-            f"Response preview: {response[:400]}\n"
-            f"Envelope preview: {envelope_preview}"
-        )
+            f"but `structured_output` was missing (conv={conv_id})."
+        ]
+        if not response.strip():
+            parts.append(
+                "Hint: `agy -p` exited with an empty response despite status=SUCCESS, "
+                "which usually means a tool call was denied in headless mode (e.g. a "
+                "command using `$(...)`/heredocs/pipes or an unapproved command). "
+                "Inspect `~/.gemini/antigravity-cli/brain/"
+                f"{conv_id}/.system_generated/logs/transcript.jsonl`."
+            )
+        parts.append(f"Response preview: {response[:400]}")
+        parts.append(f"Envelope preview: {envelope_preview}")
+        if stderr.strip():
+            parts.append(f"stderr preview: {stderr.strip()[:600]}")
+        raise AgyRunError("\n".join(parts))
 
     return AgyResult(
         response=response,
@@ -168,7 +195,11 @@ class AgyClient:
                     schema_file = Path(tmp.name)
                 cmd.extend(["--json-schema", str(schema_file)])
 
-            LOG.info("Running agy -p in %s (schema=%s)", cwd, bool(json_schema))
+            LOG.info(
+                "Running agy -p in %s (schema=%s)",
+                _display_cwd(cwd),
+                bool(json_schema),
+            )
             if dry_run:
                 return AgyResult(
                     response="[dry-run] skipped agy invocation",
@@ -191,9 +222,23 @@ class AgyClient:
                     f"stderr:\n{proc.stderr.strip()[:1200]}\n"
                     f"stdout:\n{proc.stdout.strip()[:600]}"
                 )
-            return parse_agy_json_output(
-                proc.stdout, expect_structured=json_schema is not None
+            result = parse_agy_json_output(
+                proc.stdout,
+                expect_structured=json_schema is not None,
+                stderr=proc.stderr,
             )
+            duration = (
+                f"{result.duration_seconds:.1f}s"
+                if isinstance(result.duration_seconds, (int, float))
+                else "?"
+            )
+            LOG.info(
+                "Completed agy -p in %s (%s, conv=%s)",
+                _display_cwd(cwd),
+                duration,
+                result.conversation_id or "n/a",
+            )
+            return result
         finally:
             if schema_file and schema_file.exists():
                 schema_file.unlink(missing_ok=True)
