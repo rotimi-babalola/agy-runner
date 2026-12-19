@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.venv/
+venv/
+
+# Local runner state, logs & user config (never commit!)
+config.json
+state.json
+*.log
+worktrees/
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*oauth*.json
+
+# macOS / editors
+.DS_Store
+.vscode/
+.idea/

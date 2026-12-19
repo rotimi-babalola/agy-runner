@@ -1,0 +1,31 @@
+{
+  "allowed_authors": ["your-github-username"],
+  "repos": [
+    {
+      "repo": "owner/my-app",
+      "local_path": "~/code/my-app",
+      "default_branch": "main",
+      "trigger_label": "ai-build",
+      "in_progress_label": "ai-in-progress",
+      "done_label": "ai-ready-for-review",
+      "needs_human_label": "ai-needs-human",
+      "pr_label": "ai-pr",
+      "pr_chat_trigger": "/agy"
+    }
+  ],
+  "agy": {
+    "binary": "agy",
+    "model": null,
+    "effort": "high",
+    "mode": "auto",
+    "sandbox": true,
+    "dangerously_skip_permissions": false,
+    "print_timeout": "25m",
+    "skills_dir": "~/.agents/skills"
+  },
+  "poll_interval_seconds": 60,
+  "max_review_rounds": 3,
+  "min_passing_severity_score": 4,
+  "notify_macos": true,
+  "cleanup_worktrees": false
+}

@@ -1,1 +1,147 @@
 # agy-runner
+
+A lightweight, zero-dependency local GitHub issue watcher & stacked-PR runner powered by the **official, unmodified Antigravity CLI (`agy -p`)**.
+
+Add a label (`ai-build`) to a rough GitHub issue and `agy-runner` runs your full spec → tickets → stacked PR → fresh-context code review & fix pipeline locally in isolated git worktrees, then notifies you when the PR stack is ready to test and merge.
+
+---
+
+## How it works
+
+1. You add the **`ai-build`** label to any rough GitHub issue (created by you).
+2. **`to-spec`** (fresh `agy -p` session) explores the repo and updates that parent issue with a full spec.
+3. **`to-tickets`** (fresh `agy -p` session) chooses a tracer-bullet vertical slice breakdown and creates linked GitHub sub-issues in dependency order.
+4. **Stacked PR loop** (one sub-ticket at a time, inside an isolated `git worktree` under `~/.agy-runner/worktrees/`):
+   - Cuts a branch from the previous PR's branch (starting from your default branch).
+   - **`implement`** (fresh `agy -p` session) writes code + tests and commits.
+   - Pushes the branch via your local `gh` / `git` auth and opens a **Draft PR** (so your normal cloud preview deploy triggers automatically—no deploy secrets ever touch the agent).
+   - **`full-code-review`** (completely fresh `agy -p` session—no shared context from implementation) runs both `code-review-and-quality` and `thermo-nuclear-code-quality-review` and computes a `1–5` severity score.
+   - If the score is `1`, `2`, or `3`: a fresh fixer session resolves the findings, re-runs tests, pushes, and triggers a fresh re-review (capped at `max_review_rounds`, default `3`).
+   - Once the score is `4/5` or `5/5`: flips the PR from Draft to **Ready for Review**, updates a stack navigation table across all PRs, and stacks the next sub-ticket cleanly on top.
+5. **Interactive PR Q&A (`/agy`)**: Comment `/agy <question or tweak>` on any PR created by the runner. It replies in-thread with diff-grounded answers—or applies your requested change, pushes, and automatically rebases downstream PRs in the stack.
+
+---
+
+## Google Terms of Service & Responsible Use
+
+This project is designed to stay strictly within Google Antigravity's Terms of Service:
+
+* **Unmodified official CLI only:** Runs the official `agy -p` binary locally as a subprocess. It **never** reads, extracts, copies, or proxies OAuth tokens or credentials.
+* **Personal, single-user use:** Keep `allowed_authors` restricted to **your own GitHub username only**. Do not share or pool a personal subscription across a team (for shared team CI, use Google Cloud Vertex AI, Gemini API keys, or Gemini Enterprise).
+* **Built-in rate-limit & safety guardrails:** Serial execution (1 issue at a time), minimum 15s polling interval (default `60s`), bounded review-fix rounds (default `3`), per-turn timeout (`25m`), and `--sandbox` enabled by default.
+* **No secrets stored in this repo:** Your local config (`~/.agy-runner/config.json`) and state (`~/.agy-runner/state.json`) live outside the repository.
+
+---
+
+## Prerequisites
+
+* **Python 3.10+** (standard library only—no `pip install` needed)
+* **Antigravity CLI (`agy`)** signed in (`agy login`)
+* **GitHub CLI (`gh`)** signed in (`gh auth login`)
+* **Git** with a local clone of each repository you want to watch
+* **Agent Skills** installed in `~/.agents/skills/`:
+  * `to-spec`, `to-tickets`, `implement` (and `tdd`) from [mattpocock/skills](https://github.com/mattpocock/skills)
+  * `full-code-review` & `thermo-nuclear-code-quality-review` from [rotimi-babalola/useful-skills](https://github.com/rotimi-babalola/useful-skills)
+  * `code-review-and-quality` from [addyosmani/agent-skills](https://github.com/addyosmani/agent-skills)
+
+---
+
+## Installation
+
+```bash
+git clone <this-repo-url> ~/Documents/agy-runner
+cd ~/Documents/agy-runner
+chmod +x agy-runner
+
+# Optional: put `agy-runner` on your PATH so you can run it from anywhere
+mkdir -p ~/.local/bin
+ln -sf "$(pwd)/agy-runner" ~/.local/bin/agy-runner
+```
+
+---
+
+## Quick Setup
+
+### 1. Initialize config (and add any extra repos)
+
+```bash
+# First repo (creates ~/.agy-runner/config.json):
+agy-runner init \
+  --github-user YOUR_GITHUB_USERNAME \
+  --repo owner/first-repo \
+  --local-path ~/code/first-repo
+
+# Add more repos anytime:
+agy-runner add-repo \
+  --repo owner/second-repo \
+  --local-path ~/code/second-repo
+```
+
+### 2. Pre-approve unattended commands in `~/.gemini/antigravity-cli/settings.json`
+
+Because `agy -p` runs without an interactive terminal prompt, allow the test, `git`, and `gh` commands your repos need (and deny destructive ones):
+
+```json
+{
+  "permissions": {
+    "allow": [
+      "command(git status)",
+      "command(git diff)",
+      "command(git log)",
+      "command(git add)",
+      "command(git commit)",
+      "command(regex:(npm|pnpm|yarn|bun) (run )?(test|lint|typecheck|check|build|format).*)",
+      "command(regex:(npx|pnpm exec|pnpm dlx) (vitest|jest|tsc|eslint|prettier|biome).*)",
+      "command(npm ci)",
+      "command(npm install)",
+      "command(pnpm install)",
+      "unsandboxed(npm ci)",
+      "unsandboxed(npm install)",
+      "unsandboxed(pnpm install)",
+      "command(gh issue view)",
+      "command(gh issue edit)",
+      "command(gh issue create)",
+      "command(gh pr view)",
+      "command(gh pr diff)",
+      "unsandboxed(gh issue view)",
+      "unsandboxed(gh issue edit)",
+      "unsandboxed(gh issue create)",
+      "unsandboxed(gh pr view)",
+      "unsandboxed(gh pr diff)"
+    ],
+    "deny": [
+      "command(rm -rf)",
+      "command(sudo)",
+      "command(git push --force)",
+      "command(git reset --hard)"
+    ]
+  }
+}
+```
+
+### 3. Verify setup & create GitHub labels
+
+```bash
+agy-runner doctor
+agy-runner setup-labels
+```
+
+---
+
+## Usage
+
+| Goal | Command |
+| :--- | :--- |
+| **Hands-free mode (watch labels + `/agy` PR comments)** | `agy-runner watch` |
+| **Run automatically on macOS login (LaunchAgent)** | `agy-runner install-launchd` |
+| **Poll once and exit** | `agy-runner watch --once` |
+| **Run one issue immediately** | `agy-runner run --repo owner/repo --issue 10 -v` |
+| **Resume an interrupted issue (skips completed steps)** | `agy-runner run --repo owner/repo --issue 10 --resume -v` |
+| **Run fresh-window `full-code-review` loop on one PR** | `agy-runner review --repo owner/repo --pr 15 -v` |
+| **Answer `/agy` comments on one PR now** | `agy-runner chat --repo owner/repo --pr 15 -v` |
+
+### Running unit tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
