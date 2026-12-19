@@ -224,7 +224,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         resume=args.resume,
     )
     print(f"Finished {repo_cfg.repo}#{args.issue} with status: {state.status}")
-    return 0 if state.status in {"ready", "running"} else 2
+    return 0 if state.status in {"ready", "running", "completed"} else 2
 
 
 def _cmd_review(args: argparse.Namespace) -> int:

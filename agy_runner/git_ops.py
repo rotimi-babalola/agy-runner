@@ -181,11 +181,24 @@ def restack_branch(
     return True
 
 
-def remove_worktree(repo_root: Path, worktree_dir: Path) -> None:
+def remove_worktree(repo_root: Path, worktree_dir: Path) -> bool:
+    """Remove a linked git worktree; return True only if it was actually removed."""
     with _repo_lock(repo_root):
-        if worktree_dir.exists():
-            subprocess.run(
-                ["git", "worktree", "remove", "--force", str(worktree_dir)],
-                cwd=str(repo_root),
-                check=False,
+        if not worktree_dir.exists():
+            return False
+        proc = subprocess.run(
+            ["git", "worktree", "remove", "--force", str(worktree_dir)],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 or worktree_dir.exists():
+            LOG.warning(
+                "Failed removing worktree %s (exit %s): %s",
+                worktree_dir,
+                proc.returncode,
+                proc.stderr.strip(),
             )
+            return False
+        return True
