@@ -19,6 +19,7 @@ Add a label (`ai-build`) to a rough GitHub issue and `agy-runner` runs your full
    - If the score is `1`, `2`, or `3`: a fresh fixer session resolves the findings, re-runs tests, pushes, and triggers a fresh re-review (capped at `max_review_rounds`, default `3`).
    - Once the score is `4/5` or `5/5`: flips the PR from Draft to **Ready for Review**, updates a stack navigation table across all PRs, and stacks the next sub-ticket cleanly on top.
 5. **Interactive PR Q&A (`/agy`)**: Comment `/agy <question or tweak>` on any PR created by the runner. It replies in-thread with diff-grounded answers—or applies your requested change, pushes, and automatically rebases downstream PRs in the stack.
+6. **Post-merge completion & cleanup**: While `agy-runner watch` (or `watch --once`) runs, it detects when stacked PRs are merged. Once every PR in an issue's stack is merged, it logs a completion message, posts a final summary comment on the parent issue, removes runner labels, closes the parent issue as completed, sends a macOS notification, and cleans up the issue's local worktree(s).
 
 ---
 

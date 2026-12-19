@@ -9,11 +9,19 @@ import os
 import shutil
 import tempfile
 import threading
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterator, Literal
+
+PRStatus = Literal["draft", "ready", "needs_human", "merged", "closed"]
+IssueStatus = Literal[
+    "running", "ready", "needs_human", "failed", "completed", "closed"
+]
+TERMINAL_PR_STATUSES: frozenset[str] = frozenset({"merged", "closed"})
+RECONCILABLE_ISSUE_STATUSES: frozenset[str] = frozenset({"ready", "needs_human"})
 
 LOG = logging.getLogger(__name__)
 
@@ -32,8 +40,12 @@ class StackEntry:
     base_branch: str
     pr_number: int
     pr_url: str
-    status: str  # "draft" | "ready" | "needs_human"
+    status: PRStatus | str
     last_score: int | None = None
+
+    @property
+    def is_terminal(self) -> bool:
+        return self.status in TERMINAL_PR_STATUSES
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -67,7 +79,7 @@ class IssueRunState:
 
     repo: str
     parent_issue: int
-    status: str  # "running" | "ready" | "needs_human" | "failed"
+    status: IssueStatus | str
     worktree_path: str | None = None
     tickets: list[dict[str, Any]] = field(default_factory=list)
     stack: list[StackEntry] = field(default_factory=list)
@@ -212,6 +224,53 @@ class StateStore:
             data["issues"][self._issue_key(state.repo, state.parent_issue)] = (
                 state.to_dict()
             )
+
+    def update_issue(
+        self,
+        repo: str,
+        issue_number: int,
+        updater: Callable[[IssueRunState], IssueRunState | None],
+    ) -> IssueRunState | None:
+        """Atomically load, transform, and persist one tracked issue under exclusive lock.
+
+        If the issue does not exist or `updater` returns `None`, no write occurs.
+        """
+        key = self._issue_key(repo, issue_number)
+        with self._thread_lock:
+            with self.lock_path.open("a+", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    data = self._read_disk(backup_if_corrupt=True)
+                    raw = data["issues"].get(key)
+                    if raw is None:
+                        return None
+                    current = IssueRunState.from_dict(raw)
+                    updated = updater(current)
+                    if updated is None:
+                        return None
+                    updated.updated_at = _utc_now()
+                    data["issues"][key] = updated.to_dict()
+                    self._write_disk(data)
+                    self._cache_sig = self._stat_signature()
+                    self._cache_data = data
+                    return updated
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def list_issues(self, repo: str | None = None) -> list[IssueRunState]:
+        """Return tracked issue states, optionally filtered by repository slug."""
+        repo_lower = repo.lower() if repo is not None else None
+        with self._locked_data(write=False) as data:
+            results: list[IssueRunState] = []
+            for raw in data["issues"].values():
+                if (
+                    repo_lower is not None
+                    and str(raw.get("repo", "")).lower() != repo_lower
+                ):
+                    continue
+                results.append(IssueRunState.from_dict(raw))
+            results.sort(key=lambda item: (item.repo.lower(), item.parent_issue))
+            return results
 
     def find_stack_for_pr(
         self, repo: str, pr_number: int

@@ -18,10 +18,12 @@ from .pipeline import (
     matches_chat_trigger,
     run_issue_pipeline,
 )
+from .stack import reconcile_merged_stacks
 from .state import StateStore
 
 LOG = logging.getLogger(__name__)
 MAX_PR_CHAT_WORKERS = 2
+MAX_RECONCILE_WORKERS = 2
 
 
 class _KeyedPool:
@@ -53,6 +55,10 @@ class _KeyedPool:
     def active_count(self) -> int:
         with self._lock:
             return len(self._active)
+
+    def active_keys(self) -> set[str]:
+        with self._lock:
+            return set(self._active.keys())
 
     def try_submit(self, key: str, fn: Callable[[], None]) -> int | None:
         """Submit `fn` if `key` is idle and capacity permits; return new active count."""
@@ -105,6 +111,8 @@ class ParallelWatcher:
         self.dry_run = dry_run
 
         self._repo_cursor = 0
+        self._active_issues_lock = threading.Lock()
+        self._active_issue_by_repo: dict[str, int] = {}
         self._issues = _KeyedPool(
             max_workers=config.max_concurrent_issues,
             thread_name_prefix="agy-issue",
@@ -114,40 +122,78 @@ class ParallelWatcher:
             max_workers=MAX_PR_CHAT_WORKERS,
             thread_name_prefix="agy-chat",
         )
+        self._reconciles = _KeyedPool(
+            max_workers=MAX_RECONCILE_WORKERS,
+            thread_name_prefix="agy-reconcile",
+        )
 
     def poll_tick(self) -> None:
-        """Run one non-blocking poll pass across PR comments and labeled issues."""
+        """Run one non-blocking poll pass across PR comments, labeled issues, and merged stacks."""
         # 1. Dispatch PR Q&A comments first on their own pool so they never wait behind builds
+        open_pr_snapshots: list[tuple[RepoConfig, set[int]]] = []
         for repo_cfg in self.config.repos:
-            self._dispatch_pr_comments(repo_cfg)
+            open_pr_numbers = self._dispatch_pr_comments(repo_cfg)
+            if open_pr_numbers is not None:
+                open_pr_snapshots.append((repo_cfg, open_pr_numbers))
 
         # 2. Dispatch labeled issues across idle repos in round-robin order
         repos = self.config.repos
-        if not repos:
-            return
-        start = self._repo_cursor % len(repos)
-        ordered_repos = repos[start:] + repos[:start]
-        self._repo_cursor = (start + 1) % len(repos)
+        if repos:
+            start = self._repo_cursor % len(repos)
+            ordered_repos = repos[start:] + repos[:start]
+            self._repo_cursor = (start + 1) % len(repos)
 
-        for repo_cfg in ordered_repos:
-            if not self._issues.has_capacity():
-                break
-            if self._issues.is_active(repo_cfg.repo.lower()):
-                continue
-            self._dispatch_next_issue(repo_cfg)
+            for repo_cfg in ordered_repos:
+                if not self._issues.has_capacity():
+                    break
+                if self._issues.is_active(repo_cfg.repo.lower()):
+                    continue
+                self._dispatch_next_issue(repo_cfg)
+
+        # 3. Reconcile merged/closed stacked PRs non-blockingly using step 1's open-PR snapshots
+        for repo_cfg, open_pr_numbers in open_pr_snapshots:
+            busy_issues = self._busy_parent_issues(repo_cfg.repo)
+            self._reconciles.try_submit(
+                repo_cfg.repo.lower(),
+                lambda rc=repo_cfg, open_prs=open_pr_numbers, skip=busy_issues: self._run_reconcile_worker(
+                    rc, open_prs, skip
+                ),
+            )
 
     def wait_all(self) -> None:
-        """Wait for all currently dispatched issue and PR-chat tasks to finish."""
+        """Wait for all currently dispatched issue, PR-chat, and reconcile tasks to finish."""
         self._issues.wait_all()
         self._chats.wait_all()
+        self._reconciles.wait_all()
 
     def shutdown(self) -> None:
         """Wait for in-flight workers and close thread pools cleanly."""
-        active_count = self._issues.active_count() + self._chats.active_count()
+        active_count = (
+            self._issues.active_count()
+            + self._chats.active_count()
+            + self._reconciles.active_count()
+        )
         if active_count:
             LOG.info("Waiting for %d active worker(s) to finish cleanly...", active_count)
         self._issues.shutdown()
         self._chats.shutdown()
+        self._reconciles.shutdown()
+
+    def _busy_parent_issues(self, repo: str) -> set[int]:
+        """Return parent issue numbers currently active in PR chat or issue workers."""
+        busy: set[int] = set()
+        stack_prefix = f"{repo.lower()}#stack-"
+        for key in self._chats.active_keys():
+            if key.startswith(stack_prefix):
+                try:
+                    busy.add(int(key.removeprefix(stack_prefix)))
+                except ValueError:
+                    pass
+        with self._active_issues_lock:
+            active_num = self._active_issue_by_repo.get(repo.lower())
+            if active_num is not None:
+                busy.add(active_num)
+        return busy
 
     def _chat_slot_key(self, repo: str, pr_number: int) -> str:
         """Serialize PR chats per tracked stack so restacking sibling PRs never races."""
@@ -157,12 +203,12 @@ class ParallelWatcher:
             return f"{repo.lower()}#stack-{issue_state.parent_issue}"
         return f"{repo.lower()}#pr-{pr_number}"
 
-    def _dispatch_pr_comments(self, repo_cfg: RepoConfig) -> None:
+    def _dispatch_pr_comments(self, repo_cfg: RepoConfig) -> set[int] | None:
         try:
             prs = self.gh.list_open_prs_by_label(repo_cfg.repo, repo_cfg.pr_label)
         except Exception:
             LOG.exception("Failed listing PRs for %s", repo_cfg.repo)
-            return
+            return None
 
         grouped: dict[str, list[tuple[GitHubPR, list[GitHubComment]]]] = {}
         for pr in prs:
@@ -196,6 +242,26 @@ class ParallelWatcher:
                     rc, batches
                 ),
             )
+        return {pr.number for pr in prs}
+
+    def _run_reconcile_worker(
+        self,
+        repo_cfg: RepoConfig,
+        open_pr_numbers: set[int],
+        skip_parent_issues: set[int],
+    ) -> None:
+        try:
+            reconcile_merged_stacks(
+                config=self.config,
+                repo_cfg=repo_cfg,
+                gh=self.gh,
+                state_store=self.state_store,
+                open_pr_numbers=open_pr_numbers,
+                skip_parent_issues=skip_parent_issues,
+                dry_run=self.dry_run,
+            )
+        except Exception:
+            LOG.exception("Failed reconciling merged stacks for %s", repo_cfg.repo)
 
     def _run_chat_worker(
         self,
@@ -253,11 +319,18 @@ class ParallelWatcher:
                 )
                 continue
 
+            with self._active_issues_lock:
+                self._active_issue_by_repo[repo_key] = issue.number
             active_slots = self._issues.try_submit(
                 repo_key,
-                lambda rc=repo_cfg, num=issue.number: self._run_issue_worker(rc, num),
+                lambda rc=repo_cfg, num=issue.number, rk=repo_key: self._run_issue_worker(
+                    rc, num, rk
+                ),
             )
             if active_slots is None:
+                with self._active_issues_lock:
+                    if self._active_issue_by_repo.get(repo_key) == issue.number:
+                        self._active_issue_by_repo.pop(repo_key, None)
                 return
             LOG.info(
                 "Dispatching %s#%s (%d/%d concurrent repo slots active)",
@@ -268,7 +341,9 @@ class ParallelWatcher:
             )
             return
 
-    def _run_issue_worker(self, repo_cfg: RepoConfig, issue_number: int) -> None:
+    def _run_issue_worker(
+        self, repo_cfg: RepoConfig, issue_number: int, repo_key: str
+    ) -> None:
         try:
             run_issue_pipeline(
                 config=self.config,
@@ -282,6 +357,10 @@ class ParallelWatcher:
         except Exception:
             # Error already logged & reported on GitHub inside run_issue_pipeline.
             pass
+        finally:
+            with self._active_issues_lock:
+                if self._active_issue_by_repo.get(repo_key) == issue_number:
+                    self._active_issue_by_repo.pop(repo_key, None)
 
 
 def poll_once(

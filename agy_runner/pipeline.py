@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -35,12 +34,37 @@ from .prompts import (
     build_to_spec_prompt,
     build_to_tickets_prompt,
 )
+from .stack import (
+    BOT_MARKER,
+    STACK_END,
+    STACK_START,
+    finalize_completed_stack,
+    issue_worktree_path,
+    notify_macos,
+    pr_worktree_path,
+    reconcile_merged_stacks,
+    render_stack_table,
+    sync_stack_tables,
+    upsert_stack_table,
+)
 from .state import IssueRunState, StackEntry, StateStore
 
 LOG = logging.getLogger(__name__)
-BOT_MARKER = "<!-- agy-runner-bot -->"
-STACK_START = "<!-- agy-stack-start -->"
-STACK_END = "<!-- agy-stack-end -->"
+__all__ = [
+    "BOT_MARKER",
+    "STACK_END",
+    "STACK_START",
+    "handle_pr_comment",
+    "matches_chat_trigger",
+    "notify_macos",
+    "parse_tickets_from_issue_comments",
+    "reconcile_merged_stacks",
+    "render_stack_table",
+    "review_and_fix_pr",
+    "run_issue_pipeline",
+    "run_pr_review_only",
+    "upsert_stack_table",
+]
 
 
 def matches_chat_trigger(body: str, trigger: str) -> bool:
@@ -76,81 +100,6 @@ def parse_tickets_from_issue_comments(
     return []
 
 
-def notify_macos(title: str, message: str) -> None:
-    """Send a native macOS banner notification (best-effort)."""
-    safe_title = title.replace('"', "'")
-    safe_msg = message.replace('"', "'")
-    subprocess.run(
-        [
-            "osascript",
-            "-e",
-            f'display notification "{safe_msg}" with title "{safe_title}"',
-        ],
-        check=False,
-        capture_output=True,
-    )
-
-
-def render_stack_table(
-    *,
-    parent_issue: int,
-    stack: list[StackEntry],
-    current_pr_number: int | None = None,
-) -> str:
-    """Render a clean markdown table linking every PR in the stack."""
-    lines = [
-        STACK_START,
-        f"### Stacked PRs for #{parent_issue}",
-        "",
-        "| Step | Sub-ticket | PR | Base | Review Score | Status |",
-        "| :--- | :--- | :--- | :--- | :--- | :--- |",
-    ]
-    for idx, entry in enumerate(stack, start=1):
-        marker = " **(this PR)**" if entry.pr_number == current_pr_number else ""
-        score = f"{entry.last_score}/5" if entry.last_score is not None else "Pending"
-        lines.append(
-            f"| {idx}/{len(stack)} | #{entry.sub_issue_number} | "
-            f"#{entry.pr_number}{marker} | `{entry.base_branch}` | "
-            f"{score} | {entry.status} |"
-        )
-    lines.append(STACK_END)
-    return "\n".join(lines)
-
-
-def upsert_stack_table(body: str, stack_table: str) -> str:
-    """Replace or append the stack overview table inside a PR description."""
-    if STACK_START in body and STACK_END in body:
-        before = body.split(STACK_START, 1)[0].rstrip()
-        after = body.split(STACK_END, 1)[1].lstrip()
-        parts = [p for p in (before, stack_table, after) if p]
-        return "\n\n".join(parts)
-    if not body.strip():
-        return stack_table
-    return f"{body.rstrip()}\n\n{stack_table}"
-
-
-def _sync_stack_tables(
-    gh: GitHubClient, repo: str, parent_issue: int, stack: list[StackEntry]
-) -> None:
-    """Keep every PR in the stack updated with links to all sibling PRs."""
-    for entry in stack:
-        try:
-            pr = gh.get_pr(repo, entry.pr_number)
-            table = render_stack_table(
-                parent_issue=parent_issue,
-                stack=stack,
-                current_pr_number=entry.pr_number,
-            )
-            gh.update_pr_body(repo, entry.pr_number, upsert_stack_table(pr.body, table))
-        except Exception:
-            LOG.exception("Failed to sync stack table on PR #%s", entry.pr_number)
-
-
-def _worktree_path(config: RunnerConfig, repo_cfg: RepoConfig, issue_num: int) -> Path:
-    repo_dir = repo_cfg.repo.replace("/", "__")
-    return config.data_dir / "worktrees" / repo_dir / f"issue-{issue_num}"
-
-
 def _prepare_pr_worktree(
     *,
     config: RunnerConfig,
@@ -171,12 +120,7 @@ def _prepare_pr_worktree(
         parent_num = issue_state.parent_issue
         sub_num = issue_state.stack[stack_idx].sub_issue_number
 
-    worktree_dir = (
-        config.data_dir
-        / "worktrees"
-        / repo_cfg.repo.replace("/", "__")
-        / f"pr-{pr.number}"
-    )
+    worktree_dir = pr_worktree_path(config, repo_cfg, pr.number)
     ensure_worktree(
         repo_root=repo_cfg.local_path,
         worktree_dir=worktree_dir,
@@ -347,7 +291,7 @@ def run_issue_pipeline(
             f"Issue #{issue_number} author '{issue.author}' is not in `allowed_authors`."
         )
 
-    worktree_dir = _worktree_path(config, repo_cfg, issue_number)
+    worktree_dir = issue_worktree_path(config, repo_cfg, issue_number)
     existing_state = state_store.get_issue(repo_cfg.repo, issue_number) if resume else None
     run_state = (
         existing_state
@@ -499,8 +443,56 @@ def run_issue_pipeline(
             elif resume:
                 pr = gh.find_pr_by_head(repo_cfg.repo, branch_name)
 
-            if pr is not None and not pr.is_draft and (
-                existing_entry is None or existing_entry.status == "ready"
+            pr_state = pr.state.upper() if pr is not None else None
+            if pr is not None and pr_state == "MERGED":
+                LOG.info(
+                    "Phase 3/3 [%d/%d]: PR #%s for #%s is already merged — skipping.",
+                    idx,
+                    len(tickets),
+                    pr.number,
+                    sub_num,
+                )
+                if existing_entry is None:
+                    run_state.stack.append(
+                        StackEntry(
+                            sub_issue_number=sub_num,
+                            title=sub_title,
+                            branch=pr.head_ref,
+                            base_branch=pr.base_ref,
+                            pr_number=pr.number,
+                            pr_url=pr.url,
+                            status="merged",
+                        )
+                    )
+                    state_store.save_issue(run_state)
+                elif existing_entry.status != "merged":
+                    existing_entry.status = "merged"
+                    state_store.save_issue(run_state)
+                # Leave base_branch / base_ref unchanged: a merged PR is already landed
+                # on the current base (avoiding stale deleted pr.base_ref values).
+                continue
+
+            if pr is not None and pr_state == "CLOSED":
+                LOG.info(
+                    "Phase 3/3 [%d/%d]: Previous PR #%s for #%s was closed without merging — recreating from %s.",
+                    idx,
+                    len(tickets),
+                    pr.number,
+                    sub_num,
+                    base_branch,
+                )
+                if existing_entry is not None:
+                    run_state.stack.remove(existing_entry)
+                    state_store.save_issue(run_state)
+                pr = None
+                existing_entry = None
+                branch_name = f"ai/issue-{issue_number}-{idx:02d}-{sub_slug}"
+
+            if (
+                pr is not None
+                and pr_state == "OPEN"
+                and not pr.is_draft
+                and (existing_entry is None or existing_entry.status == "ready")
             ):
                 LOG.info(
                     "Phase 3/3 [%d/%d]: PR #%s for #%s is already ready — skipping.",
@@ -523,7 +515,7 @@ def run_issue_pipeline(
                     )
                     state_store.save_issue(run_state)
                 base_branch = pr.head_ref
-                base_ref = f"origin/{pr.head_ref}"
+                base_ref = f"origin/{base_branch}"
                 continue
 
             if pr is not None:
@@ -615,7 +607,7 @@ def run_issue_pipeline(
                 )
                 run_state.stack.append(stack_entry)
                 state_store.save_issue(run_state)
-                _sync_stack_tables(gh, repo_cfg.repo, issue_number, run_state.stack)
+                sync_stack_tables(gh, repo_cfg.repo, issue_number, run_state.stack)
 
             # 3c. Fresh-context `full-code-review` -> fix -> re-review loop
             passed_review, last_score = review_and_fix_pr(
@@ -634,7 +626,7 @@ def run_issue_pipeline(
             if passed_review:
                 stack_entry.status = "ready"
                 gh.mark_pr_ready(repo_cfg.repo, pr.number)
-                _sync_stack_tables(gh, repo_cfg.repo, issue_number, run_state.stack)
+                sync_stack_tables(gh, repo_cfg.repo, issue_number, run_state.stack)
                 state_store.save_issue(run_state)
 
                 # Advance stack base only AFTER this PR is reviewed & fixed!
@@ -655,7 +647,7 @@ def run_issue_pipeline(
                         f"Reply with `{repo_cfg.pr_chat_trigger} ...` to discuss or request targeted fixes."
                     ),
                 )
-                _sync_stack_tables(gh, repo_cfg.repo, issue_number, run_state.stack)
+                sync_stack_tables(gh, repo_cfg.repo, issue_number, run_state.stack)
                 break
 
         # Finalize parent issue status + notify user
@@ -679,11 +671,32 @@ def run_issue_pipeline(
                     f"{config.max_review_rounds} review rounds.\n\n{stack_md}"
                 ),
             )
+            LOG.info(
+                "Paused %s#%s (status=needs_human): %d/%d stacked PR(s) created; awaiting human input.",
+                repo_cfg.repo,
+                issue_number,
+                len(run_state.stack),
+                len(tickets),
+            )
             if config.notify_macos:
                 notify_macos(
                     f"agy-runner: Needs input ({repo_cfg.repo}#{issue_number})",
                     "Review loop hit max rounds. Check PR comments.",
                 )
+        elif run_state.stack and all(
+            entry.status == "merged" for entry in run_state.stack
+        ):
+            completed = finalize_completed_stack(
+                config=config,
+                repo_cfg=repo_cfg,
+                gh=gh,
+                state_store=state_store,
+                issue_state=run_state,
+                allowed_statuses=frozenset({"running"}),
+            )
+            if completed is not None:
+                return completed
+            run_state.status = "ready"
         else:
             run_state.status = "ready"
             gh.update_issue_labels(
@@ -702,6 +715,14 @@ def run_issue_pipeline(
                     f"{stack_md}\n\n"
                     f"Ask questions or request tweaks on any PR by commenting `{repo_cfg.pr_chat_trigger} <your question>`."
                 ),
+            )
+            pr_refs = ", ".join(f"#{entry.pr_number}" for entry in run_state.stack)
+            LOG.info(
+                "Finished %s#%s (status=ready): %d stacked PR(s) passed full-code-review and are ready to merge (%s).",
+                repo_cfg.repo,
+                issue_number,
+                len(run_state.stack),
+                pr_refs,
             )
             if config.notify_macos:
                 notify_macos(
