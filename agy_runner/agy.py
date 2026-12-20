@@ -29,6 +29,69 @@ class AgyResult:
     conversation_id: str | None
     duration_seconds: float | None
     raw_envelope: dict[str, Any]
+    stderr: str = ""
+
+    @property
+    def status(self) -> str:
+        """Normalized status from the CLI envelope, or 'unknown' if absent."""
+        raw = str(self.raw_envelope.get("status") or "").strip().upper()
+        return raw or "unknown"
+
+    def format_diagnostic(
+        self,
+        headline: str,
+        *,
+        max_response_chars: int = 700,
+        max_stderr_chars: int = 400,
+    ) -> str:
+        """Format an actionable diagnostic report for an unexpected `agy -p` outcome."""
+        conv_id = (self.conversation_id or "").strip() or "unknown"
+        parts = [f"{headline} (conv={conv_id})."]
+        cleaned_response = self.response.strip()
+        transcript = transcript_path_for(self.conversation_id)
+        if cleaned_response:
+            preview = cleaned_response[:max_response_chars]
+            if len(cleaned_response) > max_response_chars:
+                preview += "..."
+            parts.append(f"Agent response preview:\n{preview}")
+            if transcript:
+                parts.append(f"Transcript: `{transcript}`")
+        else:
+            parts.append(format_empty_response_hint(self.status, self.conversation_id))
+        stderr_note = _format_stderr_note(self.stderr, max_chars=max_stderr_chars)
+        if stderr_note:
+            parts.append(stderr_note.lstrip("\n"))
+        return "\n".join(parts)
+
+
+def transcript_path_for(conversation_id: str | None) -> str | None:
+    """Return the local `agy -p` transcript path for a conversation ID, if known."""
+    cleaned = (conversation_id or "").strip()
+    if not cleaned or cleaned == "unknown":
+        return None
+    return (
+        f"~/.gemini/antigravity-cli/brain/{cleaned}"
+        "/.system_generated/logs/transcript.jsonl"
+    )
+
+
+def format_empty_response_hint(
+    status: str | None, conversation_id: str | None
+) -> str:
+    """Explain likely causes when `agy -p` exits with an empty response."""
+    cleaned_status = (status or "").strip()
+    status_label = (
+        "unknown"
+        if not cleaned_status or cleaned_status.lower() == "unknown"
+        else cleaned_status.upper()
+    )
+    transcript = transcript_path_for(conversation_id)
+    transcript_hint = f" Inspect `{transcript}`." if transcript else ""
+    return (
+        f"Hint: `agy -p` exited with an empty response despite status={status_label}, "
+        "which usually means a tool call was denied in headless mode (e.g. a "
+        f"command using `$(...)`/heredocs/pipes or an unapproved command).{transcript_hint}"
+    )
 
 
 def _display_cwd(cwd: Path) -> str:
@@ -42,9 +105,12 @@ def _display_cwd(cwd: Path) -> str:
     return str(cwd)
 
 
-def _format_stderr_note(stderr: str) -> str:
+def _format_stderr_note(stderr: str, *, max_chars: int = 600) -> str:
     cleaned = stderr.strip()
-    return f"\nstderr preview: {cleaned[:600]}" if cleaned else ""
+    if not cleaned:
+        return ""
+    preview = cleaned[:max_chars] + ("..." if len(cleaned) > max_chars else "")
+    return f"\nstderr preview: {preview}"
 
 
 def parse_agy_json_output(
@@ -69,6 +135,7 @@ def parse_agy_json_output(
             conversation_id=None,
             duration_seconds=None,
             raw_envelope={},
+            stderr=stderr.strip(),
         )
 
     status = str(envelope.get("status", "")).upper()
@@ -95,17 +162,7 @@ def parse_agy_json_output(
             f"but `structured_output` was missing (conv={conv_id})."
         ]
         if not response.strip():
-            status_label = status or "unknown"
-            transcript_hint = (
-                f" Inspect `~/.gemini/antigravity-cli/brain/{conv_id}/.system_generated/logs/transcript.jsonl`."
-                if conv_id != "unknown"
-                else ""
-            )
-            parts.append(
-                f"Hint: `agy -p` exited with an empty response despite status={status_label}, "
-                "which usually means a tool call was denied in headless mode (e.g. a "
-                f"command using `$(...)`/heredocs/pipes or an unapproved command).{transcript_hint}"
-            )
+            parts.append(format_empty_response_hint(status, conv_id))
         parts.append(f"Response preview: {response[:400]}")
         parts.append(f"Envelope preview: {envelope_preview}")
         if stderr_note:
@@ -118,6 +175,7 @@ def parse_agy_json_output(
         conversation_id=envelope.get("conversation_id"),
         duration_seconds=envelope.get("duration_seconds"),
         raw_envelope=envelope,
+        stderr=stderr.strip(),
     )
 
 

@@ -21,7 +21,7 @@ from .git_ops import (
     run_git,
     slugify,
 )
-from .github import GitHubClient, GitHubError, GitHubIssue, GitHubPR
+from .github import GitHubClient, GitHubError, GitHubIssue, GitHubPR, GitHubRefState
 from .prompts import (
     FULL_REVIEW_SCHEMA,
     TO_SPEC_SCHEMA,
@@ -49,7 +49,9 @@ def parse_tickets_from_issue_comments(
     comments: tuple[dict[str, Any], ...],
 ) -> list[dict[str, Any]]:
     """Recover ordered sub-tickets from the runner's previous summary comment."""
-    pattern = re.compile(r"^\s*\d+\.\s+#(\d+)\s+[—-]\s+(.+?)\s*$")
+    pattern = re.compile(
+        r"^\s*\d+\.\s+#(\d+)\s+[—-]\s+(.+?)(?:\s+\(blocked by (#\d+(?:,\s*#\d+)*)\))?\s*$"
+    )
     for comment in reversed(comments):
         body = str(comment.get("body") or "")
         if BOT_MARKER not in body or "ordered sub-ticket" not in body:
@@ -60,13 +62,19 @@ def parse_tickets_from_issue_comments(
             if match:
                 num = int(match.group(1))
                 title = match.group(2).strip()
-                found.append(
-                    {
-                        "number": num,
-                        "title": title,
-                        "slug": slugify(title),
-                    }
+                raw_blockers = (
+                    [tok.strip() for tok in match.group(3).split(",")]
+                    if match.group(3)
+                    else []
                 )
+                entry: dict[str, Any] = {
+                    "number": num,
+                    "title": title,
+                    "slug": slugify(title),
+                }
+                if raw_blockers:
+                    entry["blocked_by"] = _parse_blocker_numbers(raw_blockers)
+                found.append(entry)
         if found:
             return found
     return []
@@ -275,7 +283,7 @@ def _resolve_tickets(
     ctx.state_store.save_issue(ctx.run_state)
 
     ticket_lines = "\n".join(
-        f"{i}. #{t['number']} — {t['title']}" for i, t in enumerate(tickets, start=1)
+        _format_ticket_summary_line(i, t) for i, t in enumerate(tickets, start=1)
     )
     ctx.gh.comment_on_issue(
         repo,
@@ -289,6 +297,110 @@ def _resolve_tickets(
         ),
     )
     return specced_issue, tickets
+
+
+@dataclass(frozen=True)
+class _HaltInfo:
+    """Details explaining why the pipeline paused cleanly for human intervention."""
+
+    comment_summary: str
+    log_reason: str
+    notification_body: str
+
+
+def _parse_blocker_numbers(raw_blockers: Any) -> list[int]:
+    """Extract unique positive issue/PR numbers from a ticket's `blocked_by` field."""
+    if not isinstance(raw_blockers, (list, tuple)):
+        return []
+    result: list[int] = []
+    seen: set[int] = set()
+    for item in raw_blockers:
+        num: int | None = None
+        if isinstance(item, int) and not isinstance(item, bool):
+            num = item
+        elif isinstance(item, str):
+            cleaned = item.strip().lstrip("#").strip()
+            if cleaned.isascii() and cleaned.isdigit():
+                num = int(cleaned)
+            elif cleaned:
+                LOG.debug("Ignoring unrecognized blocker reference %r.", item)
+        if num is not None and num > 0 and num not in seen:
+            seen.add(num)
+            result.append(num)
+    return result
+
+
+def _format_ticket_summary_line(idx: int, ticket: dict[str, Any]) -> str:
+    """Render one numbered sub-ticket line, preserving blockers for comment-based resume."""
+    blockers = _parse_blocker_numbers(ticket.get("blocked_by"))
+    suffix = (
+        f" (blocked by {', '.join(f'#{num}' for num in blockers)})"
+        if blockers
+        else ""
+    )
+    return f"{idx}. #{ticket['number']} — {ticket['title']}{suffix}"
+
+
+def _fenced_code_block(text: str) -> str:
+    """Wrap `text` in a backtick fence longer than any backtick run inside `text`."""
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}\n{text}\n{fence}"
+
+
+def _check_external_blockers_halt(
+    ctx: _PipelineContext,
+    *,
+    ticket: dict[str, Any],
+    sub_num: int,
+    sub_title: str,
+    idx: int,
+    total_tickets: int,
+    in_stack_numbers: set[int],
+    parent_issue_number: int,
+) -> _HaltInfo | None:
+    """Return pause details if `ticket` has unresolved external blockers, else `None`."""
+    repo = ctx.repo_cfg.repo
+    external_nums = [
+        num
+        for num in _parse_blocker_numbers(ticket.get("blocked_by"))
+        if num not in in_stack_numbers and num != parent_issue_number
+    ]
+    unresolved: list[GitHubRefState] = [
+        ref
+        for num in external_nums
+        if not (ref := ctx.gh.get_ref_state(repo, num)).is_resolved
+    ]
+    if not unresolved:
+        return None
+
+    blocker_refs = ", ".join(f"#{b.number}" for b in unresolved)
+    blocker_bullets = "\n".join(f"- {b.format_ref()}" for b in unresolved)
+    LOG.info(
+        "Phase 3/3 [%d/%d]: Sub-ticket #%s is blocked by unresolved external issue(s) %s — pausing stack.",
+        idx,
+        total_tickets,
+        sub_num,
+        blocker_refs,
+    )
+    return _HaltInfo(
+        comment_summary=(
+            f"Paused stack before sub-ticket **#{sub_num}** ({sub_title}) — "
+            "waiting on unresolved external blocker(s):\n"
+            f"{blocker_bullets}\n\n"
+            "Earlier PR(s) in this stack (if any) are ready to review/merge. "
+            "Once the blocker(s) are resolved (closed/merged), resume with:\n"
+            "```bash\n"
+            f"./agy-runner run --repo {repo} --issue {parent_issue_number} --resume\n"
+            "```"
+        ),
+        log_reason=(
+            f"sub-ticket #{sub_num} waiting on external blocker(s): {blocker_refs}"
+        ),
+        notification_body=(
+            f"Sub-ticket #{sub_num} is waiting on external blocker(s): {blocker_refs}."
+        ),
+    )
 
 
 def _implement_and_open_draft_pr(
@@ -316,7 +428,7 @@ def _implement_and_open_draft_pr(
     checkout_branch(
         worktree_dir=ctx.worktree_dir, branch_name=branch_name, base_ref=base_ref
     )
-    ctx.agy.run_prompt(
+    impl_res = ctx.agy.run_prompt(
         prompt=build_implement_prompt(
             skills_dir=ctx.config.agy.skills_dir,
             repo=ctx.repo_cfg.repo,
@@ -334,7 +446,9 @@ def _implement_and_open_draft_pr(
 
     if not has_commits_ahead(ctx.worktree_dir, base_ref):
         raise RuntimeError(
-            f"Implement step produced no commits for sub-ticket #{sub_num}."
+            impl_res.format_diagnostic(
+                f"Implement step produced no commits for sub-ticket #{sub_num}"
+            )
         )
 
     push_branch(ctx.worktree_dir, branch_name, force_with_lease=force_with_lease)
@@ -361,11 +475,12 @@ def _execute_ticket_step(
     ticket: dict[str, Any],
     idx: int,
     total_tickets: int,
+    in_stack_numbers: set[int],
     base_branch: str,
     base_ref: str,
     resume: bool,
-) -> tuple[bool, str, str]:
-    """Process one sub-ticket in the stack; return `(halted_for_human, next_base_branch, next_base_ref)`."""
+) -> tuple[_HaltInfo | None, str, str]:
+    """Process one sub-ticket in the stack; return `(halt_info, next_base_branch, next_base_ref)`."""
     repo = ctx.repo_cfg.repo
     issue_number = issue.number
     sub_num = int(ticket["number"])
@@ -404,7 +519,7 @@ def _execute_ticket_step(
         )
         # Leave base_branch / base_ref unchanged: a merged PR is already landed
         # on the current base (avoiding stale deleted pr.base_ref values).
-        return False, base_branch, base_ref
+        return None, base_branch, base_ref
 
     recreated_branch = False
     if pr is not None and pr_state == "CLOSED":
@@ -445,7 +560,7 @@ def _execute_ticket_step(
             pr=pr,
             status="ready",
         )
-        return False, pr.head_ref, f"origin/{pr.head_ref}"
+        return None, pr.head_ref, f"origin/{pr.head_ref}"
 
     if pr is not None:
         pr_kind = "Draft PR" if pr.is_draft else "PR"
@@ -469,6 +584,19 @@ def _execute_ticket_step(
             status=existing_entry.status if existing_entry is not None else "draft",
         )
     else:
+        blocker_halt = _check_external_blockers_halt(
+            ctx,
+            ticket=ticket,
+            sub_num=sub_num,
+            sub_title=sub_title,
+            idx=idx,
+            total_tickets=total_tickets,
+            in_stack_numbers=in_stack_numbers,
+            parent_issue_number=issue_number,
+        )
+        if blocker_halt is not None:
+            return blocker_halt, base_branch, base_ref
+
         pr = _implement_and_open_draft_pr(
             ctx,
             specced_issue=specced_issue,
@@ -512,7 +640,7 @@ def _execute_ticket_step(
             ctx.gh.mark_pr_ready(repo, pr.number)
         sync_stack_tables(ctx.gh, repo, issue_number, ctx.run_state.stack)
         ctx.state_store.save_issue(ctx.run_state)
-        return False, branch_name, f"origin/{branch_name}"
+        return None, branch_name, f"origin/{branch_name}"
 
     stack_entry.status = "needs_human"
     ctx.gh.add_pr_label(repo, pr.number, ctx.repo_cfg.needs_human_label)
@@ -528,7 +656,18 @@ def _execute_ticket_step(
         ),
     )
     sync_stack_tables(ctx.gh, repo, issue_number, ctx.run_state.stack)
-    return True, base_branch, base_ref
+    return (
+        _HaltInfo(
+            comment_summary=(
+                "Paused stack — one PR still needs your eyes after "
+                f"{ctx.config.max_review_rounds} review rounds."
+            ),
+            log_reason="awaiting human input",
+            notification_body="Review loop hit max rounds. Check PR comments.",
+        ),
+        base_branch,
+        base_ref,
+    )
 
 
 def _finalize_issue_run(
@@ -536,14 +675,13 @@ def _finalize_issue_run(
     *,
     issue: GitHubIssue,
     total_tickets: int,
-    halted_for_human: bool,
+    halt_info: _HaltInfo | None,
 ) -> IssueRunState:
     """Persist final parent issue status, update GitHub labels/comments, and clean up if configured."""
     repo = ctx.repo_cfg.repo
     issue_number = issue.number
-    stack_md = render_stack_table(parent_issue=issue_number, stack=ctx.run_state.stack)
 
-    if halted_for_human:
+    if halt_info is not None:
         ctx.run_state.status = "needs_human"
         ctx.gh.update_issue_labels(
             repo,
@@ -551,26 +689,25 @@ def _finalize_issue_run(
             add=[ctx.repo_cfg.needs_human_label],
             remove=[ctx.repo_cfg.in_progress_label],
         )
-        ctx.gh.comment_on_issue(
-            repo,
-            issue_number,
-            (
-                f"{BOT_MARKER}\n"
-                f"@{issue.author} Paused stack — one PR still needs your eyes after "
-                f"{ctx.config.max_review_rounds} review rounds.\n\n{stack_md}"
-            ),
-        )
+        comment_body = f"{BOT_MARKER}\n@{issue.author} {halt_info.comment_summary}"
+        if ctx.run_state.stack:
+            stack_md = render_stack_table(
+                parent_issue=issue_number, stack=ctx.run_state.stack
+            )
+            comment_body = f"{comment_body}\n\n{stack_md}"
+        ctx.gh.comment_on_issue(repo, issue_number, comment_body)
         LOG.info(
-            "Paused %s#%s (status=needs_human): %d/%d stacked PR(s) created; awaiting human input.",
+            "Paused %s#%s (status=needs_human): %d/%d stacked PR(s) created; %s.",
             repo,
             issue_number,
             len(ctx.run_state.stack),
             total_tickets,
+            halt_info.log_reason,
         )
         if ctx.config.notify_macos:
             notify_macos(
                 f"agy-runner: Needs input ({repo}#{issue_number})",
-                "Review loop hit max rounds. Check PR comments.",
+                halt_info.notification_body,
             )
     elif ctx.run_state.stack and all(
         entry.status == "merged" for entry in ctx.run_state.stack
@@ -608,6 +745,9 @@ def _finalize_issue_run(
                 exc,
             )
     else:
+        stack_md = render_stack_table(
+            parent_issue=issue_number, stack=ctx.run_state.stack
+        )
         ctx.run_state.status = "ready"
         ctx.gh.update_issue_labels(
             repo,
@@ -727,27 +867,29 @@ def run_issue_pipeline(
 
         base_branch = repo_cfg.default_branch
         base_ref = f"origin/{base_branch}"
-        halted_for_human = False
+        in_stack_numbers = {int(t["number"]) for t in tickets}
+        halt_info: _HaltInfo | None = None
         for idx, ticket in enumerate(tickets, start=1):
-            halted_for_human, base_branch, base_ref = _execute_ticket_step(
+            halt_info, base_branch, base_ref = _execute_ticket_step(
                 ctx,
                 issue=issue,
                 specced_issue=specced_issue,
                 ticket=ticket,
                 idx=idx,
                 total_tickets=len(tickets),
+                in_stack_numbers=in_stack_numbers,
                 base_branch=base_branch,
                 base_ref=base_ref,
                 resume=resume,
             )
-            if halted_for_human:
+            if halt_info is not None:
                 break
 
         return _finalize_issue_run(
             ctx,
             issue=issue,
             total_tickets=len(tickets),
-            halted_for_human=halted_for_human,
+            halt_info=halt_info,
         )
     except Exception as exc:
         LOG.exception("Pipeline failed on %s#%s", repo_cfg.repo, issue_number)
@@ -766,7 +908,7 @@ def run_issue_pipeline(
                 (
                     f"{BOT_MARKER}\n"
                     f"@{issue.author} Automation hit an error and stopped safely:\n"
-                    f"```\n{str(exc)[:1500]}\n```"
+                    f"{_fenced_code_block(str(exc)[:1500])}"
                 ),
             )
         except Exception:

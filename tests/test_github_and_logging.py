@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from agy_runner.agy import AgyRunError, _display_cwd, parse_agy_json_output
+from agy_runner.agy import AgyResult, AgyRunError, _display_cwd, parse_agy_json_output
 from agy_runner.config import AgyConfig, RepoConfig, RunnerConfig
 from agy_runner.github import (
     GitHubClient,
@@ -203,6 +203,107 @@ class TestAgyDiagnosticsAndPrompts(unittest.TestCase):
     def test_display_cwd_uses_last_worktrees_segment(self) -> None:
         path = Path("/Users/alice/worktrees/data/worktrees/alice__app/issue-10")
         self.assertEqual(_display_cwd(path), "alice__app/issue-10")
+
+    def test_parse_agy_json_output_preserves_stderr(self) -> None:
+        raw = json.dumps(
+            {
+                "conversation_id": "conv-stderr",
+                "status": "SUCCESS",
+                "response": "Done",
+                "duration_seconds": 1.2,
+            }
+        )
+        res = parse_agy_json_output(raw, stderr="  warning line  \n")
+        self.assertEqual(res.stderr, "warning line")
+
+    def test_agy_result_format_diagnostic_normalizes_status_and_fits_budget(self) -> None:
+        missing_status = AgyResult("", None, "conv-1", 1.0, {}, stderr="err")
+        diag_empty = missing_status.format_diagnostic("No commits")
+        self.assertIn("status=unknown", diag_empty)
+        self.assertNotIn("status=UNKNOWN", diag_empty)
+        self.assertIn("conv-1/.system_generated/logs/transcript.jsonl", diag_empty)
+        self.assertIn("stderr preview: err", diag_empty)
+
+        verbose = AgyResult(
+            "R" * 1200, None, "conv-long-12345678", 2.0, {"status": "SUCCESS"}, stderr="E" * 900
+        )
+        diag_long = verbose.format_diagnostic("Implement step produced no commits for sub-ticket #104")
+        self.assertLessEqual(len(diag_long), 1500)
+        self.assertIn("Transcript:", diag_long)
+        self.assertIn("stderr preview:", diag_long)
+
+    @patch("agy_runner.github.subprocess.run")
+    def test_github_get_issue_parses_state_field(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["gh"],
+            0,
+            stdout=json.dumps(
+                {
+                    "number": 16,
+                    "title": "Deploy Worker",
+                    "body": "Body",
+                    "url": "https://github.com/alice/app/issues/16",
+                    "author": {"login": "alice"},
+                    "labels": [],
+                    "comments": [],
+                    "state": "CLOSED",
+                }
+            ),
+            stderr="",
+        )
+        client = GitHubClient(max_retries=0)
+        issue = client.get_issue("alice/app", 16)
+        self.assertEqual(issue.state, "CLOSED")
+        cmd = mock_run.call_args.args[0]
+        self.assertIn("state", cmd[cmd.index("--json") + 1].split(","))
+
+    @patch("agy_runner.github.subprocess.run")
+    def test_github_get_ref_state_minimal_fields_pr_fallback_and_no_transient_double_retry(
+        self, mock_run: MagicMock
+    ) -> None:
+        client = GitHubClient(max_retries=0)
+
+        # 1. Open issue uses minimal --json title,state (no body/comments)
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["gh"], 0, stdout=json.dumps({"title": "Deploy Worker", "state": "OPEN"}), stderr=""
+        )
+        ref = client.get_ref_state("alice/app", 16)
+        self.assertFalse(ref.is_resolved)
+        self.assertEqual(ref.format_ref(), "#16 (Deploy Worker — OPEN)")
+        cmd = mock_run.call_args.args[0]
+        self.assertEqual(cmd[cmd.index("--json") + 1], "title,state")
+
+        # 2. Non-transient issue lookup miss falls back to PR lookup (MERGED vs CLOSED unmerged)
+        mock_run.reset_mock()
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="Could not resolve to an Issue"),
+            subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps({"title": "Merged PR", "state": "MERGED"}), stderr=""),
+        ]
+        merged_ref = client.get_ref_state("alice/app", 99)
+        self.assertTrue(merged_ref.is_resolved)
+        self.assertEqual(mock_run.call_count, 2)
+
+        mock_run.reset_mock()
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="Could not resolve to an Issue"),
+            subprocess.CompletedProcess(["gh"], 0, stdout=json.dumps({"title": "Closed PR", "state": "CLOSED"}), stderr=""),
+        ]
+        closed_unmerged = client.get_ref_state("alice/app", 100)
+        self.assertFalse(closed_unmerged.is_resolved)
+        self.assertEqual(closed_unmerged.format_ref(), "#100 (Closed PR — CLOSED)")
+
+        # 3. Transient timeout or connection reset does NOT fall back to `gh pr view`
+        for transient_side_effect in (
+            subprocess.TimeoutExpired(["gh"], timeout=30.0),
+            subprocess.CompletedProcess(["gh"], 1, stdout="", stderr="HTTP 502: Bad Gateway"),
+        ):
+            mock_run.reset_mock()
+            mock_run.side_effect = [transient_side_effect]
+            with self.assertLogs("agy_runner.github", level="WARNING"):
+                unverified = client.get_ref_state("alice/app", 101)
+            self.assertFalse(unverified.is_resolved)
+            self.assertEqual(unverified.state, "UNVERIFIED")
+            self.assertEqual(mock_run.call_count, 1)
 
     def test_prompts_steer_gh_away_from_command_substitution_and_scope_tmp_by_repo(
         self,
