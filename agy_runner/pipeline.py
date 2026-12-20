@@ -132,6 +132,7 @@ def review_and_fix_pr(
             ),
             cwd=worktree_dir,
             json_schema=FULL_REVIEW_SCHEMA,
+            max_timeout_retries=1,
         )
         review_data = review_res.structured_output or {}
         last_score = int(review_data.get("overall_score", 1))
@@ -843,7 +844,11 @@ def run_issue_pipeline(
         repo_cfg.repo,
         issue_number,
         add=[repo_cfg.in_progress_label],
-        remove=[repo_cfg.trigger_label, repo_cfg.needs_human_label],
+        remove=[
+            repo_cfg.trigger_label,
+            repo_cfg.needs_human_label,
+            repo_cfg.done_label,
+        ],
     )
     if not resume:
         gh.comment_on_issue(
