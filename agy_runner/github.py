@@ -48,6 +48,10 @@ def is_transient_github_error(stderr: str) -> bool:
 class GitHubError(RuntimeError):
     """Raised when a `gh` CLI call fails."""
 
+    def __init__(self, message: str, *, transient: bool = False) -> None:
+        super().__init__(message)
+        self.transient = transient
+
 
 @dataclass(frozen=True)
 class GitHubIssue:
@@ -83,6 +87,21 @@ class GitHubPR:
     base_ref: str
     is_draft: bool
     state: str
+
+
+@dataclass(frozen=True)
+class GitHubRefState:
+    """Minimal status snapshot for a GitHub issue or pull request reference."""
+
+    number: int
+    state: str
+    title: str | None = None
+    is_resolved: bool = False
+
+    def format_ref(self) -> str:
+        if self.title:
+            return f"#{self.number} ({self.title} — {self.state})"
+        return f"#{self.number} ({self.state})"
 
 
 def _parse_issue(
@@ -202,7 +221,9 @@ class GitHubClient:
                     attempt += 1
                     continue
 
-            raise GitHubError(f"`gh {cmd_preview}` failed ({error_detail}")
+            raise GitHubError(
+                f"`gh {cmd_preview}` failed ({error_detail}", transient=transient
+            )
 
     def list_labeled_issues(self, repo: str, label: str) -> list[GitHubIssue]:
         out = self._run(
@@ -239,6 +260,82 @@ class GitHubClient:
             retry=True,
         )
         return _parse_issue(json.loads(out), include_comments=True)
+
+    def get_ref_state(self, repo: str, number: int) -> GitHubRefState:
+        """Fetch minimal `(title, state)` for an issue or PR without full bodies/comments.
+
+        Falls back from `gh issue view` to `gh pr view` only on non-transient errors
+        (e.g. when `number` refers to a PR), avoiding double-retry amplification during
+        network or 5xx outages.
+        """
+        try:
+            out = self._run(
+                [
+                    "issue",
+                    "view",
+                    str(number),
+                    "--repo",
+                    repo,
+                    "--json",
+                    "title,state",
+                ],
+                retry=True,
+            )
+            data = json.loads(out)
+            state = str(data.get("state") or "OPEN").upper()
+            title = str(data.get("title") or "").strip() or None
+            return GitHubRefState(
+                number=number,
+                title=title,
+                state=state,
+                is_resolved=(state == "CLOSED"),
+            )
+        except GitHubError as issue_exc:
+            if issue_exc.transient or is_transient_github_error(str(issue_exc)):
+                LOG.warning(
+                    "Transient error checking blocker %s#%s (%s); treating as unresolved.",
+                    repo,
+                    number,
+                    issue_exc,
+                )
+                return GitHubRefState(number=number, state="UNVERIFIED")
+            LOG.debug(
+                "Could not fetch %s#%s as an issue (%s); checking as PR.",
+                repo,
+                number,
+                issue_exc,
+            )
+
+        try:
+            out = self._run(
+                [
+                    "pr",
+                    "view",
+                    str(number),
+                    "--repo",
+                    repo,
+                    "--json",
+                    "title,state",
+                ],
+                retry=True,
+            )
+            data = json.loads(out)
+            state = str(data.get("state") or "OPEN").upper()
+            title = str(data.get("title") or "").strip() or None
+            return GitHubRefState(
+                number=number,
+                title=title,
+                state=state,
+                is_resolved=(state == "MERGED"),
+            )
+        except GitHubError as pr_exc:
+            LOG.warning(
+                "Could not verify state of external blocker %s#%s (%s); treating as unresolved.",
+                repo,
+                number,
+                pr_exc,
+            )
+            return GitHubRefState(number=number, state="UNVERIFIED")
 
     def ensure_label(
         self, repo: str, name: str, color: str, description: str
