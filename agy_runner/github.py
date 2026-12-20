@@ -58,6 +58,7 @@ class GitHubIssue:
     author: str
     labels: tuple[str, ...]
     comments: tuple[dict[str, Any], ...] = ()
+    state: str = "OPEN"
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ def _parse_issue(
         author=str((data.get("author") or {}).get("login") or ""),
         labels=tuple(lbl["name"] for lbl in (data.get("labels") or [])),
         comments=tuple(data.get("comments") or []) if include_comments else (),
+        state=str(data.get("state") or "OPEN"),
     )
 
 
@@ -214,7 +216,7 @@ class GitHubClient:
                 "--state",
                 "open",
                 "--json",
-                "number,title,body,url,author,labels",
+                "number,title,body,url,author,labels,state",
                 "--limit",
                 "20",
             ],
@@ -232,7 +234,7 @@ class GitHubClient:
                 "--repo",
                 repo,
                 "--json",
-                "number,title,body,url,author,labels,comments",
+                "number,title,body,url,author,labels,comments,state",
             ],
             retry=True,
         )

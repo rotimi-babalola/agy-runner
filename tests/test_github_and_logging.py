@@ -204,6 +204,43 @@ class TestAgyDiagnosticsAndPrompts(unittest.TestCase):
         path = Path("/Users/alice/worktrees/data/worktrees/alice__app/issue-10")
         self.assertEqual(_display_cwd(path), "alice__app/issue-10")
 
+    def test_parse_agy_json_output_preserves_stderr(self) -> None:
+        raw = json.dumps(
+            {
+                "conversation_id": "conv-stderr",
+                "status": "SUCCESS",
+                "response": "Done",
+                "duration_seconds": 1.2,
+            }
+        )
+        res = parse_agy_json_output(raw, stderr="  warning line  \n")
+        self.assertEqual(res.stderr, "warning line")
+
+    @patch("agy_runner.github.subprocess.run")
+    def test_github_get_issue_parses_state_field(self, mock_run: MagicMock) -> None:
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["gh"],
+            0,
+            stdout=json.dumps(
+                {
+                    "number": 16,
+                    "title": "Deploy Worker",
+                    "body": "Body",
+                    "url": "https://github.com/alice/app/issues/16",
+                    "author": {"login": "alice"},
+                    "labels": [],
+                    "comments": [],
+                    "state": "CLOSED",
+                }
+            ),
+            stderr="",
+        )
+        client = GitHubClient(max_retries=0)
+        issue = client.get_issue("alice/app", 16)
+        self.assertEqual(issue.state, "CLOSED")
+        cmd = mock_run.call_args.args[0]
+        self.assertIn("state", cmd[cmd.index("--json") + 1].split(","))
+
     def test_prompts_steer_gh_away_from_command_substitution_and_scope_tmp_by_repo(
         self,
     ) -> None:

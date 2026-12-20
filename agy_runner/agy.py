@@ -29,6 +29,31 @@ class AgyResult:
     conversation_id: str | None
     duration_seconds: float | None
     raw_envelope: dict[str, Any]
+    stderr: str = ""
+
+
+def transcript_path_for(conversation_id: str | None) -> str | None:
+    """Return the local `agy -p` transcript path for a conversation ID, if known."""
+    if not conversation_id or conversation_id == "unknown":
+        return None
+    return (
+        f"~/.gemini/antigravity-cli/brain/{conversation_id}"
+        "/.system_generated/logs/transcript.jsonl"
+    )
+
+
+def format_empty_response_hint(
+    status: str | None, conversation_id: str | None
+) -> str:
+    """Explain likely causes when `agy -p` exits with an empty response."""
+    status_label = status or "unknown"
+    transcript = transcript_path_for(conversation_id)
+    transcript_hint = f" Inspect `{transcript}`." if transcript else ""
+    return (
+        f"Hint: `agy -p` exited with an empty response despite status={status_label}, "
+        "which usually means a tool call was denied in headless mode (e.g. a "
+        f"command using `$(...)`/heredocs/pipes or an unapproved command).{transcript_hint}"
+    )
 
 
 def _display_cwd(cwd: Path) -> str:
@@ -69,6 +94,7 @@ def parse_agy_json_output(
             conversation_id=None,
             duration_seconds=None,
             raw_envelope={},
+            stderr=stderr.strip(),
         )
 
     status = str(envelope.get("status", "")).upper()
@@ -95,17 +121,7 @@ def parse_agy_json_output(
             f"but `structured_output` was missing (conv={conv_id})."
         ]
         if not response.strip():
-            status_label = status or "unknown"
-            transcript_hint = (
-                f" Inspect `~/.gemini/antigravity-cli/brain/{conv_id}/.system_generated/logs/transcript.jsonl`."
-                if conv_id != "unknown"
-                else ""
-            )
-            parts.append(
-                f"Hint: `agy -p` exited with an empty response despite status={status_label}, "
-                "which usually means a tool call was denied in headless mode (e.g. a "
-                f"command using `$(...)`/heredocs/pipes or an unapproved command).{transcript_hint}"
-            )
+            parts.append(format_empty_response_hint(status, conv_id))
         parts.append(f"Response preview: {response[:400]}")
         parts.append(f"Envelope preview: {envelope_preview}")
         if stderr_note:
@@ -118,6 +134,7 @@ def parse_agy_json_output(
         conversation_id=envelope.get("conversation_id"),
         duration_seconds=envelope.get("duration_seconds"),
         raw_envelope=envelope,
+        stderr=stderr.strip(),
     )
 
 
