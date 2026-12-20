@@ -24,6 +24,9 @@ VALID_PR_STATUSES: frozenset[str] = frozenset(get_args(PRStatus))
 VALID_ISSUE_STATUSES: frozenset[str] = frozenset(get_args(IssueStatus))
 TERMINAL_PR_STATUSES: frozenset[PRStatus] = frozenset({"merged", "closed"})
 RECONCILABLE_ISSUE_STATUSES: frozenset[IssueStatus] = frozenset({"ready", "needs_human"})
+RESUMABLE_ISSUE_STATUSES: frozenset[IssueStatus] = frozenset(
+    {"failed", "needs_human", "ready"}
+)
 
 
 def _parse_pr_status(value: Any) -> PRStatus:
@@ -100,6 +103,13 @@ class IssueRunState:
     tickets: list[dict[str, Any]] = field(default_factory=list)
     stack: list[StackEntry] = field(default_factory=list)
     updated_at: str = field(default_factory=_utc_now)
+
+    @property
+    def can_auto_resume(self) -> bool:
+        """Whether re-triggering this issue should resume existing tickets/PRs."""
+        return self.status in RESUMABLE_ISSUE_STATUSES and bool(
+            self.tickets or self.stack
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {

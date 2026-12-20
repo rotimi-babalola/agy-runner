@@ -333,15 +333,19 @@ class ParallelWatcher:
                 )
                 continue
 
+            resume = bool(existing and existing.can_auto_resume)
             active_slots = self._issues.try_submit(
                 repo_key,
-                lambda rc=repo_cfg, num=issue.number: self._run_issue_worker(rc, num),
+                lambda rc=repo_cfg, num=issue.number, res=resume: self._run_issue_worker(
+                    rc, num, resume=res
+                ),
                 meta=(repo_key, issue.number),
             )
             if active_slots is None:
                 return
             LOG.info(
-                "Dispatching %s#%s (%d/%d concurrent repo slots active)",
+                "%s %s#%s (%d/%d concurrent repo slots active)",
+                "Resuming" if resume else "Dispatching",
                 repo_cfg.repo,
                 issue.number,
                 active_slots,
@@ -349,7 +353,9 @@ class ParallelWatcher:
             )
             return
 
-    def _run_issue_worker(self, repo_cfg: RepoConfig, issue_number: int) -> None:
+    def _run_issue_worker(
+        self, repo_cfg: RepoConfig, issue_number: int, *, resume: bool = False
+    ) -> None:
         try:
             run_issue_pipeline(
                 config=self.config,
@@ -359,6 +365,7 @@ class ParallelWatcher:
                 agy=self.agy,
                 state_store=self.state_store,
                 dry_run=self.dry_run,
+                resume=resume,
             )
         except Exception:
             # Error already logged & reported on GitHub inside run_issue_pipeline.

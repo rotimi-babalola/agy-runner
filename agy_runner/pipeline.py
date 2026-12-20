@@ -132,6 +132,7 @@ def review_and_fix_pr(
             ),
             cwd=worktree_dir,
             json_schema=FULL_REVIEW_SCHEMA,
+            max_timeout_retries=1,
         )
         review_data = review_res.structured_output or {}
         last_score = int(review_data.get("overall_score", 1))
