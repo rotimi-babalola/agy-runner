@@ -18,7 +18,7 @@ from agy_runner.agy import (
 )
 from agy_runner.config import AgyConfig, RepoConfig, RunnerConfig
 from agy_runner.github import GitHubIssue, GitHubPR
-from agy_runner.pipeline import review_and_fix_pr
+from agy_runner.pipeline import review_and_fix_pr, run_issue_pipeline
 from agy_runner.prompts import FULL_REVIEW_SCHEMA
 from agy_runner.state import IssueRunState, StackEntry, StateStore
 from agy_runner.watcher import poll_once
@@ -148,6 +148,9 @@ class TestAgyTimeoutDiagnosticsAndRetries(unittest.TestCase):
         self.assertEqual(mock_run.call_count, 2)
         self.assertTrue(ctx.exception.is_timeout)
         self.assertEqual(ctx.exception.conversation_id, "conv-timeout-2")
+        self.assertIn("2/2 attempts", str(ctx.exception))
+        self.assertIn("conv-timeout-1", str(ctx.exception))
+        self.assertIn("conv-timeout-2", str(ctx.exception))
 
     @patch("agy_runner.agy.subprocess.run")
     def test_run_prompt_does_not_retry_non_timeout_errors_and_surfaces_transcript(
@@ -217,16 +220,187 @@ class TestAgyTimeoutDiagnosticsAndRetries(unittest.TestCase):
         self.assertEqual(mock_run.call_count, 2)
         self.assertEqual(result.conversation_id, "conv-recovered")
 
-    def test_run_prompt_rejects_negative_max_timeout_retries(self) -> None:
+    def test_run_prompt_rejects_negative_or_bool_max_timeout_retries(self) -> None:
         client = AgyClient(AgyConfig())
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaises(ValueError):
+            for invalid in (-1, True, False):
+                with self.subTest(invalid=invalid):
+                    with self.assertRaises(ValueError):
+                        client.run_prompt(
+                            prompt="hi",
+                            cwd=Path(tmp),
+                            dry_run=True,
+                            max_timeout_retries=invalid,
+                        )
+
+    @patch("agy_runner.agy.tempfile.NamedTemporaryFile")
+    def test_dry_run_skips_temp_schema_file_creation(
+        self, mock_tmp: MagicMock
+    ) -> None:
+        client = AgyClient(AgyConfig())
+        with tempfile.TemporaryDirectory() as tmp:
+            res = client.run_prompt(
+                prompt="Review PR",
+                cwd=Path(tmp),
+                json_schema=FULL_REVIEW_SCHEMA,
+                dry_run=True,
+            )
+        self.assertEqual(res.conversation_id, "dry-run")
+        mock_tmp.assert_not_called()
+
+    @patch("agy_runner.agy.subprocess.run")
+    def test_incidental_print_timeout_text_in_stderr_does_not_false_trigger_retry(
+        self, mock_run: MagicMock
+    ) -> None:
+        # 1. Structured non-timeout AGY_ERROR must win even when earlier stderr mentions "print timeout".
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["agy"],
+            1,
+            stdout=json.dumps(
+                {
+                    "conversation_id": "conv-denied-with-noise",
+                    "status": "ERROR",
+                    "error": "tool denied",
+                }
+            ),
+            stderr=(
+                "diff --git a/agy.py b/agy.py\n"
+                "+# Handle print timeout cleanly\n"
+                'AGY_ERROR: {"short_error":"tool denied","status":"PERMISSION_DENIED","reason":"tool_denied"}\n'
+            ),
+        )
+        client = AgyClient(AgyConfig())
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(AgyRunError) as ctx:
                 client.run_prompt(
-                    prompt="hi",
+                    prompt="Review PR",
                     cwd=Path(tmp),
-                    dry_run=True,
-                    max_timeout_retries=-1,
+                    max_timeout_retries=1,
                 )
+        self.assertEqual(mock_run.call_count, 1)
+        self.assertFalse(ctx.exception.is_timeout)
+        self.assertEqual(ctx.exception.reason, "tool_denied")
+
+        # 2. Unstructured stderr mentioning "print timeout" mid-line does not trigger retry,
+        #    while an anchored CLI timeout line does.
+        mock_run.reset_mock()
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["agy"],
+            1,
+            stdout="",
+            stderr="traceback: failed while testing print timeout helper\n",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(AgyRunError) as noise_ctx:
+                client.run_prompt(
+                    prompt="Review PR",
+                    cwd=Path(tmp),
+                    max_timeout_retries=1,
+                )
+        self.assertEqual(mock_run.call_count, 1)
+        self.assertFalse(noise_ctx.exception.is_timeout)
+
+        mock_run.reset_mock()
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                ["agy"],
+                3,
+                stdout="",
+                stderr="[agy] print timeout after 25m0s with turn in progress\n",
+            ),
+            _success_review_proc("conv-cli-line-recovered", score=5),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertLogs("agy_runner.agy", level="WARNING"):
+                res = client.run_prompt(
+                    prompt="Review PR",
+                    cwd=Path(tmp),
+                    json_schema=FULL_REVIEW_SCHEMA,
+                    max_timeout_retries=1,
+                )
+        self.assertEqual(mock_run.call_count, 2)
+        self.assertEqual(res.conversation_id, "conv-cli-line-recovered")
+
+    @patch("agy_runner.agy.subprocess.run")
+    def test_error_diagnostics_preserve_transcript_and_tail_within_comment_budget(
+        self, mock_run: MagicMock
+    ) -> None:
+        # 1. Non-zero exit with verbose stderr + stdout fits <= 1500 chars and keeps trailing AGY_ERROR.
+        conv_id = "conv-verbose-nonzero-1234"
+        verbose_stderr = (
+            ("noise log line\n" * 160)
+            + 'AGY_ERROR: {"short_error":"print timeout after 25m0s","status":"DEADLINE_EXCEEDED","reason":"print_timeout"}\n'
+        )
+        verbose_stdout = json.dumps(
+            {
+                "conversation_id": conv_id,
+                "status": "ERROR",
+                "error": "E" * 900,
+                "response": "R" * 900,
+            }
+        )
+        mock_run.return_value = subprocess.CompletedProcess(
+            ["agy"], 3, stdout=verbose_stdout, stderr=verbose_stderr
+        )
+        client = AgyClient(AgyConfig())
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(AgyRunError) as ctx:
+                client.run_prompt(prompt="Review PR", cwd=Path(tmp))
+        msg = str(ctx.exception)
+        self.assertLessEqual(len(msg), 1500)
+        self.assertIn(f"(conv={conv_id})", msg)
+        self.assertIn("Transcript:", msg)
+        self.assertIn("Error: print timeout after 25m0s", msg)
+        self.assertIn("AGY_ERROR:", msg)
+        self.assertLess(msg.index("Transcript:"), msg.index("Error:"))
+        self.assertLess(msg.index("Error:"), msg.index("stderr:"))
+
+        # 2. Exit-0 non-success envelope with huge error keeps Transcript before Error within 1500 chars.
+        huge_err = json.dumps(
+            {
+                "conversation_id": "conv-huge-err",
+                "status": "FAILED",
+                "error": "X" * 2000,
+            }
+        )
+        with self.assertRaises(AgyRunError) as status_ctx:
+            parse_agy_json_output(huge_err, stderr="S" * 1500)
+        status_msg = str(status_ctx.exception)
+        self.assertLessEqual(len(status_msg), 1500)
+        self.assertIn("(conv=conv-huge-err)", status_msg)
+        self.assertIn("Transcript:", status_msg)
+        self.assertLess(status_msg.index("Transcript:"), status_msg.index("Error:"))
+
+        # 3. Empty stdout with AGY_ERROR on stderr extracts timeout metadata + conversation_id.
+        with self.assertRaises(AgyRunError) as empty_ctx:
+            parse_agy_json_output(
+                "",
+                stderr='AGY_ERROR: {"conversation_id":"conv-empty-stderr","reason":"print_timeout","status":"DEADLINE_EXCEEDED","short_error":"print timeout"}\n',
+            )
+        self.assertTrue(empty_ctx.exception.is_timeout)
+        self.assertEqual(empty_ctx.exception.conversation_id, "conv-empty-stderr")
+        self.assertIn("Transcript:", str(empty_ctx.exception))
+
+        # 4. Missing structured_output with non-empty response attaches conversation_id & Transcript,
+        #    and normal success normalizes "unknown"/whitespace conversation_id.
+        with self.assertRaises(AgyRunError) as missing_ctx:
+            parse_agy_json_output(
+                json.dumps(
+                    {
+                        "conversation_id": " conv-nonempty ",
+                        "status": "SUCCESS",
+                        "response": "plain text without json",
+                    }
+                ),
+                expect_structured=True,
+            )
+        self.assertEqual(missing_ctx.exception.conversation_id, "conv-nonempty")
+        self.assertIn("Transcript:", str(missing_ctx.exception))
+
+        normalized = parse_agy_json_output(
+            json.dumps({"conversation_id": " unknown ", "status": "SUCCESS", "response": "ok"})
+        )
+        self.assertIsNone(normalized.conversation_id)
 
 
 class TestReviewTimeoutRetryWiring(unittest.TestCase):
@@ -369,6 +543,16 @@ class TestWatcherAutoResume(unittest.TestCase):
                 False,
             ),
             (
+                "ready_with_tickets",
+                IssueRunState(
+                    "alice/app",
+                    21,
+                    "ready",
+                    tickets=[{"number": 112, "title": "Slice 1", "slug": "slice-1"}],
+                ),
+                True,
+            ),
+            (
                 "completed_with_tickets",
                 IssueRunState(
                     "alice/app",
@@ -417,6 +601,78 @@ class TestWatcherAutoResume(unittest.TestCase):
                 self.assertEqual(mock_pipeline.call_count, 1)
                 self.assertEqual(mock_pipeline.call_args.kwargs["issue_number"], issue_number)
                 self.assertIs(mock_pipeline.call_args.kwargs["resume"], expected_resume)
+
+    @patch("agy_runner.pipeline.ensure_worktree")
+    def test_resuming_ready_issue_clears_done_label_on_start(
+        self, _mock_worktree: MagicMock
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            tmp = Path(tmp_str)
+            repo_cfg = RepoConfig(repo="alice/app", local_path=tmp)
+            cfg = RunnerConfig(
+                allowed_authors=("alice",),
+                repos=(repo_cfg,),
+                agy=AgyConfig(skills_dir=tmp),
+                data_dir=tmp / "data",
+                notify_macos=False,
+            )
+            store = StateStore(tmp / "state.json")
+            store.save_issue(
+                IssueRunState(
+                    repo="alice/app",
+                    parent_issue=21,
+                    status="ready",
+                    tickets=[{"number": 112, "title": "Slice 1", "slug": "slice-1"}],
+                    stack=[
+                        StackEntry(
+                            112,
+                            "Slice 1",
+                            "ai/issue-21-01-slice-1",
+                            "main",
+                            201,
+                            "https://x/201",
+                            "ready",
+                        )
+                    ],
+                )
+            )
+            gh = MagicMock()
+            gh.get_issue.return_value = GitHubIssue(
+                number=21,
+                title="Parent",
+                body="Body",
+                url="https://github.com/alice/app/issues/21",
+                author="alice",
+                labels=("ai-build", "ai-ready-for-review"),
+            )
+            gh.get_pr.return_value = GitHubPR(
+                201,
+                "[1/1] Slice 1",
+                "body",
+                "https://x/201",
+                "ai/issue-21-01-slice-1",
+                "main",
+                False,
+                "OPEN",
+            )
+
+            result = run_issue_pipeline(
+                config=cfg,
+                repo_cfg=repo_cfg,
+                issue_number=21,
+                gh=gh,
+                agy=MagicMock(),
+                state_store=store,
+                resume=True,
+            )
+
+            self.assertEqual(result.status, "ready")
+            first_label_call = gh.update_issue_labels.call_args_list[0]
+            self.assertEqual(first_label_call.args, ("alice/app", 21))
+            self.assertEqual(first_label_call.kwargs["add"], ["ai-in-progress"])
+            self.assertIn("ai-ready-for-review", first_label_call.kwargs["remove"])
+            self.assertIn("ai-build", first_label_call.kwargs["remove"])
+            self.assertIn("ai-needs-human", first_label_call.kwargs["remove"])
 
 
 if __name__ == "__main__":

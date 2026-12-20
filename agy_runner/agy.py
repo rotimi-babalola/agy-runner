@@ -7,13 +7,15 @@ import logging
 import re
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from .config import AgyConfig
 
 LOG = logging.getLogger(__name__)
+_STDERR_TIMEOUT_PREFIXES = ("[agy] print timeout", "error: print timeout")
 
 
 class AgyRunError(RuntimeError):
@@ -41,6 +43,7 @@ class _AgyErrorMetadata:
 
     conversation_id: str | None
     reason: str | None
+    short_error: str | None
     is_timeout: bool
 
 
@@ -69,7 +72,7 @@ class AgyResult:
         max_stderr_chars: int = 400,
     ) -> str:
         """Format an actionable diagnostic report for an unexpected `agy -p` outcome."""
-        conv_id = (self.conversation_id or "").strip() or "unknown"
+        conv_id = _clean_conversation_id(self.conversation_id) or "unknown"
         parts = [f"{headline} (conv={conv_id})."]
         cleaned_response = self.response.strip()
         transcript = transcript_path_for(self.conversation_id)
@@ -88,11 +91,36 @@ class AgyResult:
         return "\n".join(parts)
 
 
+def _clean_text(value: Any) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    return cleaned or None
+
+
 def _clean_conversation_id(value: Any) -> str | None:
-    cleaned = str(value).strip() if value is not None else ""
-    if not cleaned or cleaned == "unknown":
+    cleaned = _clean_text(value)
+    if not cleaned or cleaned.lower() == "unknown":
         return None
     return cleaned
+
+
+def _truncate_preview(text: str, max_chars: int, *, keep_tail: bool = False) -> str:
+    cleaned = text.strip()
+    if len(cleaned) <= max_chars:
+        return cleaned
+    if max_chars <= 3:
+        return cleaned[-max_chars:] if keep_tail else cleaned[:max_chars]
+    if keep_tail:
+        return "..." + cleaned[-(max_chars - 3) :]
+    return cleaned[: max_chars - 3] + "..."
+
+
+def _has_cli_timeout_line(stderr: str) -> bool:
+    for line in stderr.splitlines():
+        if line.strip().lower().startswith(_STDERR_TIMEOUT_PREFIXES):
+            return True
+    return False
 
 
 def transcript_path_for(conversation_id: str | None) -> str | None:
@@ -131,31 +159,81 @@ def _extract_error_metadata(
 ) -> _AgyErrorMetadata:
     agy_error = _extract_agy_error_payload(stderr)
     conversation_id = _clean_conversation_id(
-        envelope.get("conversation_id") if envelope else None
+        (envelope.get("conversation_id") if envelope else None)
+        or (agy_error.get("conversation_id") if agy_error else None)
     )
-    raw_reason = agy_error.get("reason") if agy_error else None
-    reason = str(raw_reason).strip() if raw_reason else None
-    raw_status = (
-        (agy_error.get("status") if agy_error else None)
-        or (envelope.get("status") if envelope else None)
-        or fallback_status
-    )
-    status = str(raw_status).strip().upper() if raw_status else ""
-    error_text = str(
+    reason = _clean_text(agy_error.get("reason") if agy_error else None)
+    agy_status = _clean_text(agy_error.get("status") if agy_error else None)
+    env_status = _clean_text(envelope.get("status") if envelope else None)
+    status = (agy_status or env_status or _clean_text(fallback_status) or "").upper()
+    short_error = _clean_text(
         (agy_error.get("short_error") if agy_error else None)
         or (envelope.get("error") if envelope else None)
         or fallback_error_text
     )
-    is_timeout = (
-        (reason or "").lower() == "print_timeout"
-        or status == "DEADLINE_EXCEEDED"
-        or "print timeout" in error_text.lower()
-        or "print timeout" in stderr.lower()
-    )
+
+    if agy_error is not None and (reason is not None or agy_status is not None):
+        is_timeout = (
+            (reason or "").lower() == "print_timeout"
+            or status == "DEADLINE_EXCEEDED"
+        )
+    else:
+        is_timeout = (
+            status == "DEADLINE_EXCEEDED"
+            or (short_error is not None and "print timeout" in short_error.lower())
+            or _has_cli_timeout_line(stderr)
+        )
+
     return _AgyErrorMetadata(
         conversation_id=conversation_id,
         reason=reason,
+        short_error=short_error,
         is_timeout=is_timeout,
+    )
+
+
+def _build_run_error(
+    headline: str,
+    *,
+    meta: _AgyErrorMetadata,
+    exit_code: int | None = None,
+    detail_lines: list[str] | None = None,
+    stderr: str = "",
+    stdout: str = "",
+    max_stderr_chars: int = 500,
+    max_stdout_chars: int = 350,
+    max_error_chars: int = 300,
+) -> AgyRunError:
+    """Build a structured, budget-safe `AgyRunError` with transcript surfaced first."""
+    header = (
+        f"{headline} (conv={meta.conversation_id})."
+        if meta.conversation_id
+        else f"{headline}."
+    )
+    parts = [header]
+    transcript = transcript_path_for(meta.conversation_id)
+    if transcript:
+        parts.append(f"Transcript: `{transcript}`")
+    if meta.short_error:
+        parts.append(f"Error: {_truncate_preview(meta.short_error, max_error_chars)}")
+    if detail_lines:
+        parts.extend(detail_lines)
+
+    cleaned_stderr = stderr.strip()
+    if cleaned_stderr:
+        parts.append(
+            f"stderr:\n{_truncate_preview(cleaned_stderr, max_stderr_chars, keep_tail=True)}"
+        )
+    cleaned_stdout = stdout.strip()
+    if cleaned_stdout:
+        parts.append(f"stdout:\n{_truncate_preview(cleaned_stdout, max_stdout_chars)}")
+
+    return AgyRunError(
+        "\n".join(parts),
+        exit_code=exit_code,
+        reason=meta.reason,
+        conversation_id=meta.conversation_id,
+        is_timeout=meta.is_timeout,
     )
 
 
@@ -164,26 +242,14 @@ def _build_nonzero_exit_error(
 ) -> AgyRunError:
     """Build a structured `AgyRunError` with transcript hint and timeout classification."""
     cleaned_stdout = stdout.strip()
-    cleaned_stderr = stderr.strip()
     envelope = _extract_json_object(cleaned_stdout) if cleaned_stdout else None
-    meta = _extract_error_metadata(envelope=envelope, stderr=cleaned_stderr)
-    header = (
-        f"`agy -p` exited with code {returncode} (conv={meta.conversation_id})."
-        if meta.conversation_id
-        else f"`agy -p` exited with code {returncode}."
-    )
-    parts = [header]
-    transcript = transcript_path_for(meta.conversation_id)
-    if transcript:
-        parts.append(f"Transcript: `{transcript}`")
-    parts.append(f"stderr:\n{cleaned_stderr[:1200]}")
-    parts.append(f"stdout:\n{cleaned_stdout[:600]}")
-    return AgyRunError(
-        "\n".join(parts),
+    meta = _extract_error_metadata(envelope=envelope, stderr=stderr)
+    return _build_run_error(
+        f"`agy -p` exited with code {returncode}",
+        meta=meta,
         exit_code=returncode,
-        reason=meta.reason,
-        conversation_id=meta.conversation_id,
-        is_timeout=meta.is_timeout,
+        stderr=stderr,
+        stdout=cleaned_stdout,
     )
 
 
@@ -230,16 +296,24 @@ def parse_agy_json_output(
 ) -> AgyResult:
     """Parse `agy -p --output-format json` stdout, with resilient fallbacks."""
     text = stdout.strip()
-    stderr_note = _format_stderr_note(stderr)
     if not text:
-        raise AgyRunError(f"`agy -p` produced empty stdout.{stderr_note}")
+        meta = _extract_error_metadata(envelope=None, stderr=stderr)
+        raise _build_run_error(
+            "`agy -p` produced empty stdout",
+            meta=meta,
+            stderr=stderr,
+        )
 
     # Some environments may emit non-JSON prefix lines before the final JSON object.
     envelope = _extract_json_object(text)
     if envelope is None:
         if expect_structured:
-            raise AgyRunError(
-                f"Expected JSON output from `agy -p`, got:\n{text[:500]}{stderr_note}"
+            meta = _extract_error_metadata(envelope=None, stderr=stderr)
+            raise _build_run_error(
+                "Expected JSON output from `agy -p`",
+                meta=meta,
+                stderr=stderr,
+                stdout=text,
             )
         return AgyResult(
             response=text,
@@ -259,16 +333,13 @@ def parse_agy_json_output(
             fallback_status=status,
             fallback_error_text=error_text,
         )
-        transcript = transcript_path_for(meta.conversation_id)
-        transcript_note = f"\nTranscript: `{transcript}`" if transcript else ""
-        raise AgyRunError(
-            f"`agy -p` finished with non-success status '{status}': "
-            f"{error_text}{transcript_note}{stderr_note}",
-            reason=meta.reason,
-            conversation_id=meta.conversation_id,
-            is_timeout=meta.is_timeout,
+        raise _build_run_error(
+            f"`agy -p` finished with non-success status '{status}'",
+            meta=meta,
+            stderr=stderr,
         )
 
+    conv_id = _clean_conversation_id(envelope.get("conversation_id"))
     response = str(envelope.get("response") or envelope.get("result") or "")
     structured = envelope.get("structured_output")
 
@@ -279,24 +350,31 @@ def parse_agy_json_output(
             structured = parsed
 
     if expect_structured and not isinstance(structured, dict):
-        conv_id = str(envelope.get("conversation_id") or "unknown")
-        envelope_preview = json.dumps(envelope, ensure_ascii=False)[:600]
-        parts = [
-            "Expected structured JSON object from `agy -p`, "
-            f"but `structured_output` was missing (conv={conv_id})."
-        ]
+        meta = _extract_error_metadata(envelope=envelope, stderr=stderr)
+        detail_lines: list[str] = []
         if not response.strip():
-            parts.append(format_empty_response_hint(status, conv_id))
-        parts.append(f"Response preview: {response[:400]}")
-        parts.append(f"Envelope preview: {envelope_preview}")
-        if stderr_note:
-            parts.append(stderr_note.lstrip("\n"))
-        raise AgyRunError("\n".join(parts))
+            detail_lines.append(format_empty_response_hint(status, conv_id))
+        else:
+            detail_lines.append(
+                f"Response preview: {_truncate_preview(response, 350)}"
+            )
+        envelope_preview = _truncate_preview(
+            json.dumps(envelope, ensure_ascii=False), 400
+        )
+        detail_lines.append(f"Envelope preview: {envelope_preview}")
+        raise _build_run_error(
+            "Expected structured JSON object from `agy -p`, "
+            "but `structured_output` was missing",
+            meta=meta,
+            detail_lines=detail_lines,
+            stderr=stderr,
+            max_stderr_chars=350,
+        )
 
     return AgyResult(
         response=response,
         structured_output=structured if isinstance(structured, dict) else None,
-        conversation_id=envelope.get("conversation_id"),
+        conversation_id=conv_id,
         duration_seconds=envelope.get("duration_seconds"),
         raw_envelope=envelope,
         stderr=stderr.strip(),
@@ -334,30 +412,41 @@ def _extract_json_object(raw: str) -> dict[str, Any] | None:
     return None
 
 
+@contextmanager
+def _temp_schema_file(json_schema: dict[str, Any] | None) -> Iterator[Path | None]:
+    """Write an optional JSON schema to a temporary file and always clean it up."""
+    if json_schema is None:
+        yield None
+        return
+    schema_file: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".schema.json",
+            delete=False,
+            encoding="utf-8",
+        ) as tmp:
+            json.dump(json_schema, tmp)
+            schema_file = Path(tmp.name)
+        yield schema_file
+    finally:
+        if schema_file and schema_file.exists():
+            schema_file.unlink(missing_ok=True)
+
+
 class AgyClient:
     """Executes fresh, isolated `agy -p` sessions directly via subprocess."""
 
     def __init__(self, config: AgyConfig) -> None:
         self.config = config
 
-    def run_prompt(
+    def _build_command(
         self,
         *,
         prompt: str,
-        cwd: Path,
-        json_schema: dict[str, Any] | None = None,
-        mode_override: str | None = None,
-        dry_run: bool = False,
-        max_timeout_retries: int = 0,
-    ) -> AgyResult:
-        """Run a single fresh `agy -p` turn in `cwd`.
-
-        Callers running strictly read-only prompts may set `max_timeout_retries`
-        (e.g. `1`) to retry in a fresh session if `agy -p` hits `print_timeout`.
-        """
-        if max_timeout_retries < 0:
-            raise ValueError("`max_timeout_retries` must be >= 0.")
-
+        mode_override: str | None,
+        schema_file: Path | None,
+    ) -> list[str]:
         cmd = [
             self.config.binary,
             "-p",
@@ -377,36 +466,74 @@ class AgyClient:
             cmd.append("--sandbox")
         if self.config.dangerously_skip_permissions:
             cmd.append("--dangerously-skip-permissions")
+        if schema_file is not None:
+            cmd.extend(["--json-schema", str(schema_file)])
+        return cmd
 
-        schema_file: Path | None = None
-        try:
-            if json_schema is not None:
-                with tempfile.NamedTemporaryFile(
-                    mode="w",
-                    suffix=".schema.json",
-                    delete=False,
-                    encoding="utf-8",
-                ) as tmp:
-                    json.dump(json_schema, tmp)
-                    schema_file = Path(tmp.name)
-                cmd.extend(["--json-schema", str(schema_file)])
+    def _run_attempt(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path,
+        expect_structured: bool,
+    ) -> AgyResult:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise _build_nonzero_exit_error(proc.returncode, proc.stdout, proc.stderr)
+        return parse_agy_json_output(
+            proc.stdout,
+            expect_structured=expect_structured,
+            stderr=proc.stderr,
+        )
 
-            if dry_run:
-                LOG.info(
-                    "Running agy -p in %s (schema=%s)",
-                    _display_cwd(cwd),
-                    bool(json_schema),
-                )
-                return AgyResult(
-                    response="[dry-run] skipped agy invocation",
-                    structured_output=None,
-                    conversation_id="dry-run",
-                    duration_seconds=0.0,
-                    raw_envelope={},
-                )
+    def run_prompt(
+        self,
+        *,
+        prompt: str,
+        cwd: Path,
+        json_schema: dict[str, Any] | None = None,
+        mode_override: str | None = None,
+        dry_run: bool = False,
+        max_timeout_retries: int = 0,
+    ) -> AgyResult:
+        """Run a single fresh `agy -p` turn in `cwd`.
 
-            total_attempts = max_timeout_retries + 1
-            for attempt in range(1, total_attempts + 1):
+        Callers running strictly read-only prompts may set `max_timeout_retries`
+        (e.g. `1`) to retry in a fresh session if `agy -p` hits `print_timeout`.
+        """
+        if isinstance(max_timeout_retries, bool) or max_timeout_retries < 0:
+            raise ValueError("`max_timeout_retries` must be a non-negative integer.")
+
+        if dry_run:
+            LOG.info(
+                "Running agy -p in %s (schema=%s)",
+                _display_cwd(cwd),
+                bool(json_schema),
+            )
+            return AgyResult(
+                response="[dry-run] skipped agy invocation",
+                structured_output=None,
+                conversation_id="dry-run",
+                duration_seconds=0.0,
+                raw_envelope={},
+            )
+
+        total_attempts = max_timeout_retries + 1
+        prior_timeout_convs: list[str] = []
+        with _temp_schema_file(json_schema) as schema_file:
+            cmd = self._build_command(
+                prompt=prompt,
+                mode_override=mode_override,
+                schema_file=schema_file,
+            )
+            attempt = 1
+            while True:
                 attempt_suffix = (
                     f", attempt={attempt}/{total_attempts}"
                     if total_attempts > 1
@@ -418,25 +545,16 @@ class AgyClient:
                     bool(json_schema),
                     attempt_suffix,
                 )
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(cwd),
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
                 try:
-                    if proc.returncode != 0:
-                        raise _build_nonzero_exit_error(
-                            proc.returncode, proc.stdout, proc.stderr
-                        )
-                    result = parse_agy_json_output(
-                        proc.stdout,
+                    result = self._run_attempt(
+                        cmd,
+                        cwd=cwd,
                         expect_structured=json_schema is not None,
-                        stderr=proc.stderr,
                     )
                 except AgyRunError as exc:
                     if exc.is_timeout and attempt < total_attempts:
+                        if exc.conversation_id:
+                            prior_timeout_convs.append(exc.conversation_id)
                         transcript = transcript_path_for(exc.conversation_id)
                         transcript_suffix = (
                             f", transcript={transcript}" if transcript else ""
@@ -450,7 +568,22 @@ class AgyClient:
                             exc.conversation_id or "n/a",
                             transcript_suffix,
                         )
+                        attempt += 1
                         continue
+                    if exc.is_timeout and attempt > 1:
+                        prior_note = (
+                            f" Prior timed-out conv(s): {', '.join(prior_timeout_convs)}."
+                            if prior_timeout_convs
+                            else ""
+                        )
+                        raise AgyRunError(
+                            f"`agy -p` timed out on all {attempt}/{total_attempts} attempts."
+                            f"{prior_note}\n{exc}",
+                            exit_code=exc.exit_code,
+                            reason=exc.reason,
+                            conversation_id=exc.conversation_id,
+                            is_timeout=True,
+                        ) from exc
                     raise
 
                 duration = (
@@ -465,7 +598,3 @@ class AgyClient:
                     result.conversation_id or "n/a",
                 )
                 return result
-            raise AssertionError("unreachable")
-        finally:
-            if schema_file and schema_file.exists():
-                schema_file.unlink(missing_ok=True)

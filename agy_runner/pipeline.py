@@ -844,7 +844,11 @@ def run_issue_pipeline(
         repo_cfg.repo,
         issue_number,
         add=[repo_cfg.in_progress_label],
-        remove=[repo_cfg.trigger_label, repo_cfg.needs_human_label],
+        remove=[
+            repo_cfg.trigger_label,
+            repo_cfg.needs_human_label,
+            repo_cfg.done_label,
+        ],
     )
     if not resume:
         gh.comment_on_issue(
