@@ -50,7 +50,7 @@ class TestPipelineBlockersAndDiagnostics(unittest.TestCase):
                 ),
                 "has_uncommitted_changes": stack.enter_context(
                     patch(
-                        "agy_runner.pipeline.has_uncommitted_changes",
+                        "agy_runner.pr_gates.has_uncommitted_changes",
                         return_value=False,
                     )
                 ),

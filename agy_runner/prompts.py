@@ -131,6 +131,13 @@ def _tmp_repo_slug(repo: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", repo).strip("-") or "repo"
 
 
+def fenced_code_block(text: str, *, info: str = "") -> str:
+    """Wrap `text` in a backtick fence longer than any backtick run inside `text`."""
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}{info}\n{text}\n{fence}"
+
+
 def _format_browser_verify_section(
     skills_dir: Path,
     browser_verify: BrowserVerifyConfig | None,
@@ -146,13 +153,16 @@ def _format_browser_verify_section(
         f"- If present, read `{_skill_path(skills_dir, 'browser-testing-with-devtools')}`.",
         f"- Required checks: {checks}.",
     ]
-    if browser_verify.dev_command:
-        lines.append(f"- Local dev server command (if not already running): `{browser_verify.dev_command}`")
+    if not readonly and browser_verify.dev_command:
+        lines.append(
+            f"- Local dev server command (if not already running): `{browser_verify.dev_command}`"
+        )
     if browser_verify.url:
         lines.append(f"- Target URL to verify: `{browser_verify.url}`")
     if readonly:
         lines.append(
-            "- Inspect the rendered UI in the browser without modifying repository files; "
+            "- Inspect the rendered UI against an already-running dev server (do NOT start "
+            "processes that write cache/build files into the git worktree or modify repository files); "
             "report any console errors, failed network requests, or layout/accessibility regressions "
             "as `[S1]`–`[S3]` findings in `review_markdown`."
         )
@@ -380,6 +390,7 @@ def build_stack_audit_prompt(
     top_branch: str,
     stack_summary: str,
 ) -> str:
+    spec_block = fenced_code_block(parent_issue.body, info="markdown")
     return f"""You are an independent **Success Auditor** starting in a completely fresh session with zero prior implementation context.
 
 Task:
@@ -392,9 +403,7 @@ Context:
 - Stacked PRs included:
 {stack_summary}
 - Parent specification:
-```markdown
-{parent_issue.body}
-```
+{spec_block}
 
 Audit checklist (CRITICAL):
 1. Do NOT edit any files or make commits. You are strictly auditing.
@@ -411,10 +420,18 @@ def build_boost_attack_prompt(
     base_ref: str,
     boost_round: int,
     prior_findings: str | None = None,
+    focus_hint: str | None = None,
 ) -> str:
     prior_block = (
-        f"\nPrevious boost round findings that were just patched (actively try to break this fix or expose edge cases it missed):\n```markdown\n{prior_findings}\n```\n"
+        "\nPrevious boost round findings that were just patched "
+        "(actively try to break this fix or expose edge cases it missed):\n"
+        f"{fenced_code_block(prior_findings, info='markdown')}\n"
         if prior_findings
+        else ""
+    )
+    focus_block = (
+        f"\nOwner focus hint: {focus_hint.strip()}\n"
+        if focus_hint and focus_hint.strip()
         else ""
     )
     return f"""You are an adversarial **Bug Hunter** running in a completely fresh read-only session (Boost Round {boost_round}).
@@ -425,7 +442,7 @@ Actively try to **break** PR #{pr.number} (`{repo}`) by hunting for subtle, high
 Target:
 - PR: #{pr.number} — {pr.title} ({pr.url})
 - Diff range: `git diff {base_ref}...HEAD` (inspect surrounding callers, locks, persistence, and error paths too)
-{prior_block}
+{focus_block}{prior_block}
 Adversarial hunt focus (CRITICAL):
 1. Do NOT edit any files or make commits. You are strictly hunting and proving bugs.
 2. Focus on real, concrete failure modes: race conditions, deadlocks, lock-ordering bugs, TOCTOU / stale state, partial-failure corruption, auth/permission bypasses, crash recovery bugs, and unhandled edge inputs.
@@ -442,15 +459,14 @@ def build_boost_fix_prompt(
     repro_summary: str,
     attack_markdown: str,
 ) -> str:
+    attack_block = fenced_code_block(attack_markdown, info="markdown")
     return f"""You are running in unattended local automation mode to patch adversarial bug-hunt findings on PR #{pr.number} (`{repo}`, Boost Round {boost_round}).
 
 Branch: `{pr.head_ref}` (targeting `{pr.base_ref}`)
 Summary to fix: {repro_summary}
 
 Adversarial report:
-```markdown
-{attack_markdown}
-```
+{attack_block}
 
 Instructions (CRITICAL):
 1. Fix every concrete bug above at the root cause—no superficial guards or silent swallowing of errors.
@@ -465,20 +481,21 @@ def build_learn_prompt(
     pr: GitHubPR,
     base_ref: str,
     comments_markdown: str,
+    diff_command: str | None = None,
 ) -> str:
+    diff_hint = diff_command or f"git diff {base_ref}...HEAD"
+    comments_block = fenced_code_block(comments_markdown, info="markdown")
     return f"""You are running in read-only **Session Learning** mode (`/learn`) for PR #{pr.number} on `{repo}`.
 
 Task:
-Inspect the PR diff (`git diff {base_ref}...HEAD`) together with the review-round findings and human `/agy` feedback below, and distill **reusable, high-signal engineering rules or skill updates** so future automated runs avoid repeating the same mistakes.
+Inspect the PR diff (`{diff_hint}`) together with the review-round findings and human `/agy` feedback below, and distill **reusable, high-signal engineering rules or skill updates** so future automated runs avoid repeating the same mistakes.
 
 PR details:
 - PR: #{pr.number} — {pr.title} ({pr.url})
 - Branch: `{pr.head_ref}` targeting `{pr.base_ref}`
 
 PR Review & Human Feedback History:
-```markdown
-{comments_markdown}
-```
+{comments_block}
 
 Rules (CRITICAL):
 1. Do NOT edit any files or make commits.

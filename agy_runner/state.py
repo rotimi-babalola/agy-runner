@@ -31,7 +31,7 @@ VALID_ISSUE_STATUSES: frozenset[str] = frozenset(get_args(IssueStatus))
 TERMINAL_PR_STATUSES: frozenset[PRStatus] = frozenset({"merged", "closed"})
 RECONCILABLE_ISSUE_STATUSES: frozenset[IssueStatus] = frozenset({"ready", "needs_human"})
 RESUMABLE_ISSUE_STATUSES: frozenset[IssueStatus] = frozenset(
-    {"failed", "needs_human", "ready", "awaiting_plan_approval"}
+    {"failed", "needs_human", "ready"}
 )
 
 

@@ -161,7 +161,7 @@ By default every phase uses the top-level `agy.model`, `agy.effort`, and `agy.mo
 }
 ```
 
-Read-only phases (`spec`, `tickets`, and `review`) are also wrapped in a git working-tree guard that automatically restores the worktree and fails loudly if a read-only turn ever modifies or commits repository files. You can also opt into `"mode": "plan"` on a phase if desired (note: `mode: "plan"` is not forced by default on `review` because headless `agy -p --mode plan` can pause for plan approval depending on CLI version).
+Read-only phases (`spec`, `tickets`, `review`, `audit`, `boost`, and `learn`) are automatically enforced per attempt inside `AgyClient` with a git working-tree guard that restores the worktree and fails loudly if a read-only turn ever modifies or commits repository files. You can also opt into `"mode": "plan"` on a phase if desired (note: `mode: "plan"` is not forced by default on `review` because headless `agy -p --mode plan` can pause for plan approval depending on CLI version).
 
 ### Live Monitoring & Remote Control (`agy.use_server`)
 
@@ -184,14 +184,14 @@ Every PR review comment, `/agy` reply, and failure diagnostic also includes a co
 Set `"require_plan_approval": true` on any repo entry to pause right after `to-spec` and `to-tickets` finish (before writing any code or opening PRs):
 
 1. `agy-runner` updates the parent spec, creates the ordered sub-tickets, swaps the label to **`ai-plan-review`**, and notifies you.
-2. You review or tweak the spec/sub-tickets on GitHub.
+2. You review or tweak the parent spec and sub-ticket bodies on GitHub (to change ticket ordering or re-split tickets, re-run without `--resume`).
 3. Add the **`ai-plan-approved`** label (or run `agy-runner run --repo owner/repo --issue <N> --resume`) and `agy-runner` immediately resumes into Phase 3 to build the stacked PRs.
 
 Run `agy-runner setup-labels` to create `ai-plan-review` and `ai-plan-approved` on your repos.
 
 ### Post-Stack Success Auditor (`audit_stack`)
 
-Set `"audit_stack": true` on any repo entry to run one final fresh, read-only audit (`phase: "audit"`) after all PRs in the stack pass individual reviews. It inspects the full combined diff (`default_branch...top_of_stack`) against the **parent issue specification**, checks for dropped requirements or cross-PR integration gaps, posts an audit report on the parent issue, and pauses with `ai-needs-human` if blocking gaps are found.
+Set `"audit_stack": true` on any repo entry to run one final fresh, read-only audit (`phase: "audit"`) after all PRs in the stack pass individual reviews (keeping draft PRs in Draft until the audit passes). It inspects the full combined diff (`default_branch...top_of_stack`) against the **parent issue specification**, checks for dropped requirements or cross-PR integration gaps, posts an audit report on the parent issue, and pauses with `ai-needs-human` if blocking gaps are found.
 
 ### Browser Verification Hook (`browser_verify`)
 
@@ -211,17 +211,17 @@ For web/frontend repositories, enable `browser_verify` on a repo entry to instru
 Run multi-round adversarial bug hunting (focused on race conditions, deadlocks, state corruption, and subtle edge cases—each fresh round tries to break the previous round's fix, bounded by `boost_rounds`, default `2`):
 
 * **Automatic per issue:** Add the **`ai-boost`** label alongside `ai-build` on high-risk issues (e.g. concurrency, auth, or migrations).
-* **On-demand via PR comment:** Comment `/agy boost` on any PR watched by `agy-runner` (fixes are automatically pushed and downstream PRs restacked).
+* **On-demand via PR comment:** Comment `/agy boost` on its own line (or `/agy boost: <focus hint>`) on any PR watched by `agy-runner` (fixes are automatically pushed and downstream PRs restacked, unless the stack is currently running).
 * **On-demand via CLI:** Run `agy-runner boost --repo owner/repo --pr <N>`.
 
 ### Session Learning (`agy-runner learn`)
 
-Turn past review rounds and `/agy` human corrections into permanent repo rules so `agy-runner` stops repeating the same mistakes:
+Turn past review rounds and `/agy` human corrections into permanent repo rules so `agy-runner` stops repeating the same mistakes (only trusted comments from `allowed_authors` and `agy-runner` review reports are ingested; relative `--write` paths resolve against the target repo's `local_path`):
 
 ```bash
 # Preview distilled rules in your terminal:
 agy-runner learn --repo owner/repo --pr 15
 
-# Append distilled rules directly to AGENTS.md (or any rules file):
-agy-runner learn --repo owner/repo --pr 15 --write ~/code/my-app/AGENTS.md
+# Append distilled rules directly to AGENTS.md in the target repo (or any absolute path):
+agy-runner learn --repo owner/repo --pr 15 --write AGENTS.md
 ```
