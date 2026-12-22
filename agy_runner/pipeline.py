@@ -25,11 +25,13 @@ from .git_ops import (
 from .github import GitHubClient, GitHubError, GitHubIssue, GitHubPR, GitHubRefState
 from .prompts import (
     FULL_REVIEW_SCHEMA,
+    STACK_AUDIT_SCHEMA,
     TO_SPEC_SCHEMA,
     TO_TICKETS_SCHEMA,
     build_fix_review_prompt,
     build_full_review_prompt,
     build_implement_prompt,
+    build_stack_audit_prompt,
     build_to_spec_prompt,
     build_to_tickets_prompt,
 )
@@ -294,6 +296,13 @@ def _resolve_tickets(
     ticket_lines = "\n".join(
         _format_ticket_summary_line(i, t) for i, t in enumerate(tickets, start=1)
     )
+    next_step_line = (
+        f"Pausing for your plan review before building PRs. Review/edit the spec or sub-tickets, "
+        f"then add the `{ctx.repo_cfg.plan_approved_label}` label (or run "
+        f"`./agy-runner run --repo {repo} --issue {issue_number} --resume`) to start building."
+        if ctx.repo_cfg.require_plan_approval
+        else "Building them sequentially as a stacked PR chain now."
+    )
     ctx.gh.comment_on_issue(
         repo,
         issue_number,
@@ -302,10 +311,142 @@ def _resolve_tickets(
             f"Spec updated and split into **{len(tickets)}** ordered sub-ticket(s):\n\n"
             f"{ticket_lines}\n\n"
             f"Rationale: {tickets_payload.get('rationale', '')}\n\n"
-            "Building them sequentially as a stacked PR chain now."
+            f"{next_step_line}"
         ),
     )
     return specced_issue, tickets
+
+
+def _pause_for_plan_approval(
+    ctx: _PipelineContext, *, issue: GitHubIssue, total_tickets: int
+) -> IssueRunState:
+    """Pause after to-spec + to-tickets so the user can review the plan before coding starts."""
+    repo = ctx.repo_cfg.repo
+    issue_number = issue.number
+    ctx.run_state.status = "awaiting_plan_approval"
+    ctx.state_store.save_issue(ctx.run_state)
+    ctx.gh.update_issue_labels(
+        repo,
+        issue_number,
+        add=[ctx.repo_cfg.plan_review_label],
+        remove=[ctx.repo_cfg.in_progress_label, ctx.repo_cfg.plan_approved_label],
+    )
+    LOG.info(
+        "Paused %s#%s (status=awaiting_plan_approval): %d sub-ticket(s) awaiting `%s` label.",
+        repo,
+        issue_number,
+        total_tickets,
+        ctx.repo_cfg.plan_approved_label,
+    )
+    if ctx.config.notify_macos:
+        notify_macos(
+            f"agy-runner: Plan ready ({repo}#{issue_number})",
+            f"{total_tickets} sub-ticket(s) ready for review. Add '{ctx.repo_cfg.plan_approved_label}' to build.",
+        )
+    return ctx.run_state
+
+
+def _run_stack_audit(
+    ctx: _PipelineContext,
+    *,
+    specced_issue: GitHubIssue,
+    top_branch: str,
+) -> tuple[_HaltInfo | None, int | None]:
+    """Run a fresh read-only Success Auditor over the full combined PR stack."""
+    repo = ctx.repo_cfg.repo
+    issue_number = specced_issue.number
+    open_entries = [e for e in ctx.run_state.stack if e.status != "merged"]
+    if not open_entries or top_branch == ctx.repo_cfg.default_branch:
+        return None, None
+
+    LOG.info(
+        "Running post-stack Success Auditor for %s#%s (%s..%s)",
+        repo,
+        issue_number,
+        ctx.repo_cfg.default_branch,
+        top_branch,
+    )
+    checkout_existing_remote_branch(
+        worktree_dir=ctx.worktree_dir, branch_name=top_branch, detach=True
+    )
+    stack_summary = "\n".join(
+        f"- PR #{e.pr_number} (sub-ticket #{e.sub_issue_number}): {e.title} [{e.status}]"
+        for e in ctx.run_state.stack
+    )
+    with guard_readonly_worktree(ctx.worktree_dir, phase="audit"):
+        audit_res = ctx.agy.run_prompt(
+            prompt=build_stack_audit_prompt(
+                repo=repo,
+                parent_issue=specced_issue,
+                default_branch=ctx.repo_cfg.default_branch,
+                top_branch=top_branch,
+                stack_summary=stack_summary,
+            ),
+            cwd=ctx.worktree_dir,
+            json_schema=STACK_AUDIT_SCHEMA,
+            phase="audit",
+            max_timeout_retries=1,
+        )
+
+    audit_data = audit_res.structured_output or {}
+    score = int(audit_data.get("overall_score", 1))
+    passed_flag = bool(audit_data.get("passed", False))
+    passed = passed_flag and score >= ctx.config.min_passing_severity_score
+    missing = [str(item).strip() for item in (audit_data.get("missing_requirements") or []) if str(item).strip()]
+    risks = [str(item).strip() for item in (audit_data.get("integration_risks") or []) if str(item).strip()]
+    audit_md = str(audit_data.get("audit_markdown") or audit_res.response)
+
+    extra_sections: list[str] = []
+    if missing:
+        extra_sections.append(
+            "**Missing parent requirements:**\n" + "\n".join(f"- {m}" for m in missing)
+        )
+    if risks:
+        extra_sections.append(
+            "**Cross-PR integration risks:**\n" + "\n".join(f"- {r}" for r in risks)
+        )
+    extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
+    verdict_label = "PASSED" if passed else "NEEDS ATTENTION"
+    ctx.gh.comment_on_issue(
+        repo,
+        issue_number,
+        (
+            f"{BOT_MARKER}\n"
+            f"## Post-Stack Success Audit — **{verdict_label}** (Score: **{score}/5**)\n\n"
+            f"{audit_md}{extra_block}\n\n"
+            f"{format_conversation_footer(audit_res.conversation_id, use_server=ctx.config.agy.use_server)}"
+        ),
+    )
+
+    if passed:
+        LOG.info(
+            "Post-stack Success Audit passed for %s#%s (score=%d/5).",
+            repo,
+            issue_number,
+            score,
+        )
+        return None, score
+
+    LOG.warning(
+        "Post-stack Success Audit flagged gaps for %s#%s (passed=%s, score=%d/5).",
+        repo,
+        issue_number,
+        passed_flag,
+        score,
+    )
+    return (
+        _HaltInfo(
+            comment_summary=(
+                f"Post-stack Success Audit scored **{score}/5** (threshold: "
+                f"{ctx.config.min_passing_severity_score}/5) and flagged spec or "
+                "integration gaps before merge. Check the audit report above and use "
+                f"`{ctx.repo_cfg.pr_chat_trigger} ...` on the relevant PR to fix them."
+            ),
+            log_reason=f"post-stack audit flagged gaps (score={score}/5)",
+            notification_body=f"Stack audit scored {score}/5 and flagged gaps before merge.",
+        ),
+        score,
+    )
 
 
 @dataclass(frozen=True)
@@ -858,6 +999,8 @@ def run_issue_pipeline(
             repo_cfg.trigger_label,
             repo_cfg.needs_human_label,
             repo_cfg.done_label,
+            repo_cfg.plan_review_label,
+            repo_cfg.plan_approved_label,
         ],
     )
     if not resume:
@@ -879,6 +1022,10 @@ def run_issue_pipeline(
             start_ref=repo_cfg.default_branch,
         )
         specced_issue, tickets = _resolve_tickets(ctx, issue, resume=resume)
+        if repo_cfg.require_plan_approval and not resume:
+            return _pause_for_plan_approval(
+                ctx, issue=issue, total_tickets=len(tickets)
+            )
 
         base_branch = repo_cfg.default_branch
         base_ref = f"origin/{base_branch}"
@@ -899,6 +1046,11 @@ def run_issue_pipeline(
             )
             if halt_info is not None:
                 break
+
+        if halt_info is None and repo_cfg.audit_stack:
+            halt_info, _audit_score = _run_stack_audit(
+                ctx, specced_issue=specced_issue, top_branch=base_branch
+            )
 
         return _finalize_issue_run(
             ctx,

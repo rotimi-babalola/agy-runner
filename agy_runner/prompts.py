@@ -78,6 +78,24 @@ PR_CHAT_SCHEMA: dict[str, Any] = {
     "required": ["action", "reply_markdown"],
 }
 
+STACK_AUDIT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "passed": {"type": "boolean"},
+        "overall_score": {"type": "integer", "minimum": 1, "maximum": 5},
+        "missing_requirements": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "integration_risks": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+        "audit_markdown": {"type": "string"},
+    },
+    "required": ["passed", "overall_score", "audit_markdown"],
+}
+
 
 def _skill_path(skills_dir: Path, name: str) -> str:
     return str(skills_dir / name / "SKILL.md")
@@ -285,3 +303,35 @@ Instructions (CRITICAL):
    - **Question only (`action: "answered"`):** Do NOT edit any files. Answer clearly in plain, everyday words referencing specific files/functions and explaining the reasoning/tradeoffs.
    - **Change requested (`action: "edited"`):** Implement the requested change cleanly on `{pr.head_ref}`, run typecheck & tests until green, commit to `{pr.head_ref}` (do NOT push—the runner pushes and restacks downstream PRs), and explain what you changed and why in simple words.
 3. Return JSON matching the required schema."""
+
+
+def build_stack_audit_prompt(
+    *,
+    repo: str,
+    parent_issue: GitHubIssue,
+    default_branch: str,
+    top_branch: str,
+    stack_summary: str,
+) -> str:
+    return f"""You are an independent **Success Auditor** starting in a completely fresh session with zero prior implementation context.
+
+Task:
+Audit the **combined stacked PR diff** for parent issue #{parent_issue.number} (`{repo}`) against the parent issue's full specification before the stack is marked ready to merge.
+
+Context:
+- Repository: `{repo}`
+- Parent issue: #{parent_issue.number} — {parent_issue.title} ({parent_issue.url})
+- Combined diff range: `git diff origin/{default_branch}...HEAD` (currently at top-of-stack branch `{top_branch}`)
+- Stacked PRs included:
+{stack_summary}
+- Parent specification:
+```markdown
+{parent_issue.body}
+```
+
+Audit checklist (CRITICAL):
+1. Do NOT edit any files or make commits. You are strictly auditing.
+2. Verify every requirement and acceptance criterion in parent issue #{parent_issue.number} is actually satisfied by the combined diff (catch requirements silently dropped between sub-tickets).
+3. Verify cross-PR integration seams, shared types/interfaces, docs, and tests cohere cleanly on the combined stack without regressions.
+4. Score the overall combined stack `1–5` (`1` = critical spec gaps or broken integration, `4–5` = ready to merge). Set `passed: true` only when all critical parent requirements are met and no blocking integration risks remain.
+5. Return JSON matching the required schema with `missing_requirements`, `integration_risks`, and a concise, evidence-backed `audit_markdown`."""

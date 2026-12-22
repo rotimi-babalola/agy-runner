@@ -303,15 +303,36 @@ class ParallelWatcher:
                     )
 
     def _dispatch_next_issue(self, repo_cfg: RepoConfig) -> None:
-        issues = self._poll_github(
+        trigger_issues = self._poll_github(
             f"issue poll for {repo_cfg.repo}",
             lambda: self.gh.list_labeled_issues(repo_cfg.repo, repo_cfg.trigger_label),
         )
-        if issues is None:
+        approved_issues: list[Any] = []
+        if repo_cfg.require_plan_approval:
+            fetched_approved = self._poll_github(
+                f"plan-approved issue poll for {repo_cfg.repo}",
+                lambda: self.gh.list_labeled_issues(
+                    repo_cfg.repo, repo_cfg.plan_approved_label
+                ),
+            )
+            if fetched_approved is not None:
+                approved_issues = fetched_approved
+
+        if trigger_issues is None and not approved_issues:
             return
 
+        candidates: list[tuple[Any, bool]] = []
+        seen_numbers: set[int] = set()
+        for issue in approved_issues:
+            seen_numbers.add(issue.number)
+            candidates.append((issue, True))
+        for issue in trigger_issues or []:
+            if issue.number not in seen_numbers:
+                seen_numbers.add(issue.number)
+                candidates.append((issue, False))
+
         repo_key = repo_cfg.repo.lower()
-        for issue in issues:
+        for issue, via_plan_approval in candidates:
             if not self.config.is_author_allowed(issue.author):
                 LOG.warning(
                     "Ignoring %s#%s because author '%s' is not in allowed_authors.",
@@ -333,7 +354,7 @@ class ParallelWatcher:
                 )
                 continue
 
-            resume = bool(existing and existing.can_auto_resume)
+            resume = via_plan_approval or bool(existing and existing.can_auto_resume)
             active_slots = self._issues.try_submit(
                 repo_key,
                 lambda rc=repo_cfg, num=issue.number, res=resume: self._run_issue_worker(
