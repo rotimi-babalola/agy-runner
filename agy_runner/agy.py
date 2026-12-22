@@ -444,9 +444,24 @@ class AgyClient:
         self,
         *,
         prompt: str,
-        mode_override: str | None,
-        schema_file: Path | None,
+        phase: str | None = None,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+        mode_override: str | None = None,
+        schema_file: Path | None = None,
     ) -> list[str]:
+        resolved = self.config.for_phase(phase)
+        effective_model = (
+            model_override if model_override is not None else resolved.model
+        )
+        effective_effort = (
+            effort_override if effort_override is not None else resolved.effort
+        )
+        effective_mode = (
+            mode_override
+            if mode_override is not None
+            else (resolved.mode or self.config.mode)
+        )
         cmd = [
             self.config.binary,
             "-p",
@@ -454,14 +469,14 @@ class AgyClient:
             "--output-format",
             "json",
             "--mode",
-            mode_override or self.config.mode,
+            effective_mode,
             "--print-timeout",
             self.config.print_timeout,
         ]
-        if self.config.model:
-            cmd.extend(["--model", self.config.model])
-        if self.config.effort:
-            cmd.extend(["--effort", self.config.effort])
+        if effective_model:
+            cmd.extend(["--model", effective_model])
+        if effective_effort:
+            cmd.extend(["--effort", effective_effort])
         if self.config.sandbox:
             cmd.append("--sandbox")
         if self.config.dangerously_skip_permissions:
@@ -498,23 +513,41 @@ class AgyClient:
         prompt: str,
         cwd: Path,
         json_schema: dict[str, Any] | None = None,
+        phase: str | None = None,
+        model_override: str | None = None,
+        effort_override: str | None = None,
         mode_override: str | None = None,
         dry_run: bool = False,
         max_timeout_retries: int = 0,
     ) -> AgyResult:
         """Run a single fresh `agy -p` turn in `cwd`.
 
-        Callers running strictly read-only prompts may set `max_timeout_retries`
-        (e.g. `1`) to retry in a fresh session if `agy -p` hits `print_timeout`.
+        Optional `phase` applies any configured `agy.phases.<phase>` overrides
+        (which explicit `*_override` arguments take precedence over). Callers
+        running strictly read-only prompts may set `max_timeout_retries` (e.g.
+        `1`) to retry in a fresh session if `agy -p` hits `print_timeout`.
         """
         if isinstance(max_timeout_retries, bool) or max_timeout_retries < 0:
             raise ValueError("`max_timeout_retries` must be a non-negative integer.")
 
+        resolved = self.config.for_phase(phase)
+        effective_model = (
+            model_override if model_override is not None else resolved.model
+        )
+        phase_meta = "".join(
+            part
+            for part in (
+                f", phase={phase}" if phase else "",
+                f", model={effective_model}" if effective_model else "",
+            )
+        )
+
         if dry_run:
             LOG.info(
-                "Running agy -p in %s (schema=%s)",
+                "Running agy -p in %s (schema=%s%s)",
                 _display_cwd(cwd),
                 bool(json_schema),
+                phase_meta,
             )
             return AgyResult(
                 response="[dry-run] skipped agy invocation",
@@ -529,6 +562,9 @@ class AgyClient:
         with _temp_schema_file(json_schema) as schema_file:
             cmd = self._build_command(
                 prompt=prompt,
+                phase=phase,
+                model_override=model_override,
+                effort_override=effort_override,
                 mode_override=mode_override,
                 schema_file=schema_file,
             )
@@ -540,9 +576,10 @@ class AgyClient:
                     else ""
                 )
                 LOG.info(
-                    "Running agy -p in %s (schema=%s%s)",
+                    "Running agy -p in %s (schema=%s%s%s)",
                     _display_cwd(cwd),
                     bool(json_schema),
+                    phase_meta,
                     attempt_suffix,
                 )
                 try:

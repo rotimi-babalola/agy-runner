@@ -14,6 +14,7 @@ from .git_ops import (
     checkout_branch,
     checkout_existing_remote_branch,
     ensure_worktree,
+    guard_readonly_worktree,
     has_commits_ahead,
     has_uncommitted_changes,
     push_branch,
@@ -120,20 +121,22 @@ def review_and_fix_pr(
             review_round,
             config.max_review_rounds,
         )
-        review_res = agy.run_prompt(
-            prompt=build_full_review_prompt(
-                skills_dir=config.agy.skills_dir,
-                repo=repo_cfg.repo,
-                pr=pr,
-                sub_issue_number=sub_issue_number or pr.number,
-                parent_issue_number=parent_issue_number or pr.number,
-                base_ref=base_ref,
-                review_round=review_round,
-            ),
-            cwd=worktree_dir,
-            json_schema=FULL_REVIEW_SCHEMA,
-            max_timeout_retries=1,
-        )
+        with guard_readonly_worktree(worktree_dir, phase="review"):
+            review_res = agy.run_prompt(
+                prompt=build_full_review_prompt(
+                    skills_dir=config.agy.skills_dir,
+                    repo=repo_cfg.repo,
+                    pr=pr,
+                    sub_issue_number=sub_issue_number or pr.number,
+                    parent_issue_number=parent_issue_number or pr.number,
+                    base_ref=base_ref,
+                    review_round=review_round,
+                ),
+                cwd=worktree_dir,
+                json_schema=FULL_REVIEW_SCHEMA,
+                phase="review",
+                max_timeout_retries=1,
+            )
         review_data = review_res.structured_output or {}
         last_score = int(review_data.get("overall_score", 1))
         review_md = str(review_data.get("review_markdown") or review_res.response)
@@ -174,6 +177,7 @@ def review_and_fix_pr(
                     review_markdown=review_md,
                 ),
                 cwd=worktree_dir,
+                phase="fix",
             )
             ensure_committed(
                 worktree_dir,
@@ -252,13 +256,15 @@ def _resolve_tickets(
         return issue, tickets
 
     LOG.info("Phase 1/3: Running `to-spec` for %s#%s", repo, issue_number)
-    spec_res = ctx.agy.run_prompt(
-        prompt=build_to_spec_prompt(
-            skills_dir=ctx.config.agy.skills_dir, repo=repo, issue=issue
-        ),
-        cwd=ctx.worktree_dir,
-        json_schema=TO_SPEC_SCHEMA,
-    )
+    with guard_readonly_worktree(ctx.worktree_dir, phase="spec"):
+        spec_res = ctx.agy.run_prompt(
+            prompt=build_to_spec_prompt(
+                skills_dir=ctx.config.agy.skills_dir, repo=repo, issue=issue
+            ),
+            cwd=ctx.worktree_dir,
+            json_schema=TO_SPEC_SCHEMA,
+            phase="spec",
+        )
     LOG.info(
         "to-spec finished (conv=%s): %s",
         spec_res.conversation_id,
@@ -268,13 +274,15 @@ def _resolve_tickets(
     specced_issue = ctx.gh.get_issue(repo, issue_number)
 
     LOG.info("Phase 2/3: Running `to-tickets` for %s#%s", repo, issue_number)
-    tickets_res = ctx.agy.run_prompt(
-        prompt=build_to_tickets_prompt(
-            skills_dir=ctx.config.agy.skills_dir, repo=repo, parent_issue=specced_issue
-        ),
-        cwd=ctx.worktree_dir,
-        json_schema=TO_TICKETS_SCHEMA,
-    )
+    with guard_readonly_worktree(ctx.worktree_dir, phase="tickets"):
+        tickets_res = ctx.agy.run_prompt(
+            prompt=build_to_tickets_prompt(
+                skills_dir=ctx.config.agy.skills_dir, repo=repo, parent_issue=specced_issue
+            ),
+            cwd=ctx.worktree_dir,
+            json_schema=TO_TICKETS_SCHEMA,
+            phase="tickets",
+        )
     tickets_payload = tickets_res.structured_output or {}
     tickets = list(tickets_payload.get("tickets") or [])
     if not tickets:
@@ -442,6 +450,7 @@ def _implement_and_open_draft_pr(
             total_steps=total_tickets,
         ),
         cwd=ctx.worktree_dir,
+        phase="implement",
     )
     ensure_committed(ctx.worktree_dir, f"feat: implement #{sub_num} ({sub_title})")
 

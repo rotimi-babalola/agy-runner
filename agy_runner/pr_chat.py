@@ -152,6 +152,7 @@ def handle_pr_comment(
         ),
         cwd=worktree_dir,
         json_schema=PR_CHAT_SCHEMA,
+        phase="chat",
     )
     data = res.structured_output or {}
     action = str(data.get("action") or "answered")

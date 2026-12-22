@@ -6,6 +6,8 @@ import logging
 import re
 import subprocess
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 LOG = logging.getLogger(__name__)
@@ -53,6 +55,53 @@ def _repo_lock(path: Path) -> threading.Lock:
 
 class GitError(RuntimeError):
     """Raised when a git command fails."""
+
+
+class ReadOnlyViolationError(GitError):
+    """Raised when a read-only agent phase modifies tracked or untracked files."""
+
+
+@contextmanager
+def guard_readonly_worktree(worktree_dir: Path, *, phase: str) -> Iterator[None]:
+    """Ensure a read-only phase leaves HEAD and working-tree status unchanged.
+
+    Skips checks if `worktree_dir` is not a git worktree (e.g. unit test fixtures).
+    If the worktree was clean before the phase and got modified, resets it back to
+    the prior commit before raising `ReadOnlyViolationError`.
+    """
+    if not (worktree_dir / ".git").exists():
+        yield
+        return
+
+    before_head = run_git(["rev-parse", "HEAD"], cwd=worktree_dir)
+    before_status = run_git(["status", "--porcelain"], cwd=worktree_dir)
+    yield
+    after_head = run_git(["rev-parse", "HEAD"], cwd=worktree_dir)
+    after_status = run_git(["status", "--porcelain"], cwd=worktree_dir)
+
+    if after_head == before_head and after_status == before_status:
+        return
+
+    if not before_status:
+        try:
+            run_git(["reset", "--hard", before_head], cwd=worktree_dir)
+            run_git(["clean", "-fd"], cwd=worktree_dir)
+        except GitError:
+            LOG.warning(
+                "Failed to restore worktree %s after read-only violation in phase '%s'.",
+                worktree_dir,
+                phase,
+            )
+
+    details: list[str] = []
+    if after_head != before_head:
+        details.append(f"HEAD moved from {before_head[:10]} to {after_head[:10]}")
+    if after_status != before_status:
+        changed = ", ".join(line.strip() for line in after_status.splitlines()[:5])
+        details.append(f"working tree changed ({changed or 'modified'})")
+    raise ReadOnlyViolationError(
+        f"Read-only phase '{phase}' unexpectedly modified repository state: {'; '.join(details)}."
+    )
 
 
 def slugify(text: str, max_len: int = 36) -> str:
