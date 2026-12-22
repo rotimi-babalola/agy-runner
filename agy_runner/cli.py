@@ -14,7 +14,6 @@ from pathlib import Path
 from .agy import AgyClient
 from .config import (
     DEFAULT_CONFIG_PATH,
-    DEFAULT_DATA_DIR,
     RepoConfig,
     RunnerConfig,
     load_config,
