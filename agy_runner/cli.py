@@ -71,6 +71,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
             "mode": "auto",
             "sandbox": True,
             "dangerously_skip_permissions": False,
+            "use_server": False,
             "print_timeout": "25m",
             "skills_dir": "~/.agents/skills",
         },
@@ -161,6 +162,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                     print(f"  [OK] Local repo exists: {repo_cfg.repo} -> {repo_cfg.local_path}")
                 else:
                     print(f"  [MISSING] Not a git repo: {repo_cfg.local_path}")
+                    ok = False
+            if cfg.agy.use_server:
+                srv = subprocess.run(
+                    [cfg.agy.binary, "server", "status"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if srv.returncode == 0:
+                    print("  [OK] agy shared server is running (--server enabled)")
+                else:
+                    print(
+                        "  [WARN] agy.use_server is true, but no shared server is running "
+                        "— start with `agy server start` (or `agy remote-control start`)"
+                    )
                     ok = False
         except Exception as exc:
             print(f"  [ERROR] Config invalid: {exc}")

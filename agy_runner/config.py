@@ -59,6 +59,7 @@ class AgyConfig:
     mode: str = "auto"  # accept-edits | auto | plan
     sandbox: bool = True
     dangerously_skip_permissions: bool = False
+    use_server: bool = False
     print_timeout: str = "25m"
     skills_dir: Path = DEFAULT_SKILLS_DIR
     phases: dict[str, PhaseConfig] = field(default_factory=dict)
@@ -201,6 +202,7 @@ def load_config(path: Path | None = None) -> RunnerConfig:
         dangerously_skip_permissions=bool(
             agy_raw.get("dangerously_skip_permissions", False)
         ),
+        use_server=bool(agy_raw.get("use_server", False)),
         print_timeout=str(agy_raw.get("print_timeout", "25m")),
         skills_dir=_expand_path(agy_raw["skills_dir"])
         if "skills_dir" in agy_raw

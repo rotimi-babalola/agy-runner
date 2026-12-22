@@ -6,7 +6,7 @@ import logging
 import re
 from pathlib import Path
 
-from .agy import AgyClient
+from .agy import AgyClient, format_conversation_footer
 from .config import RepoConfig, RunnerConfig
 from .git_ops import (
     checkout_existing_remote_branch,
@@ -211,7 +211,7 @@ def handle_pr_comment(
         (
             f"{BOT_MARKER}\n"
             f"{reply_md}{footer}\n\n"
-            f"<sub>Antigravity conversation: `{res.conversation_id or 'n/a'}`</sub>"
+            f"{format_conversation_footer(res.conversation_id, use_server=config.agy.use_server)}"
         ),
     )
     if config.notify_macos:
