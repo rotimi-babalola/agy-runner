@@ -14,7 +14,14 @@
       "require_plan_approval": false,
       "plan_review_label": "ai-plan-review",
       "plan_approved_label": "ai-plan-approved",
-      "audit_stack": false
+      "audit_stack": false,
+      "boost_label": "ai-boost",
+      "browser_verify": {
+        "enabled": false,
+        "url": "http://localhost:3000",
+        "dev_command": null,
+        "checks": ["console", "network", "layout"]
+      }
     }
   ],
   "agy": {
@@ -37,6 +44,7 @@
   "poll_interval_seconds": 60,
   "max_concurrent_issues": 1,
   "max_review_rounds": 3,
+  "boost_rounds": 2,
   "min_passing_severity_score": 4,
   "notify_macos": true,
   "cleanup_worktrees": false

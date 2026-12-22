@@ -24,10 +24,13 @@ from .git_ops import (
 )
 from .github import GitHubClient, GitHubError, GitHubIssue, GitHubPR, GitHubRefState
 from .prompts import (
+    BOOST_ATTACK_SCHEMA,
     FULL_REVIEW_SCHEMA,
     STACK_AUDIT_SCHEMA,
     TO_SPEC_SCHEMA,
     TO_TICKETS_SCHEMA,
+    build_boost_attack_prompt,
+    build_boost_fix_prompt,
     build_fix_review_prompt,
     build_full_review_prompt,
     build_implement_prompt,
@@ -133,6 +136,7 @@ def review_and_fix_pr(
                     parent_issue_number=parent_issue_number or pr.number,
                     base_ref=base_ref,
                     review_round=review_round,
+                    browser_verify=repo_cfg.browser_verify,
                 ),
                 cwd=worktree_dir,
                 json_schema=FULL_REVIEW_SCHEMA,
@@ -188,6 +192,99 @@ def review_and_fix_pr(
             push_branch(worktree_dir, pr.head_ref)
 
     return passed_review, last_score
+
+
+def run_boost_loop(
+    *,
+    config: RunnerConfig,
+    repo_cfg: RepoConfig,
+    pr: GitHubPR,
+    worktree_dir: Path,
+    base_ref: str,
+    gh: GitHubClient,
+    agy: AgyClient,
+) -> tuple[bool, bool, int]:
+    """Run multi-round adversarial bug-hunt -> fix -> re-attack loop on a PR.
+
+    Returns `(passed, pushed_fixes, rounds_run)`.
+    """
+    passed = False
+    pushed_fixes = False
+    prior_findings: str | None = None
+    rounds_run = 0
+
+    for boost_round in range(1, config.boost_rounds + 1):
+        rounds_run = boost_round
+        LOG.info(
+            "PR #%s: Adversarial boost hunt round %d/%d",
+            pr.number,
+            boost_round,
+            config.boost_rounds,
+        )
+        with guard_readonly_worktree(worktree_dir, phase="boost"):
+            attack_res = agy.run_prompt(
+                prompt=build_boost_attack_prompt(
+                    repo=repo_cfg.repo,
+                    pr=pr,
+                    base_ref=base_ref,
+                    boost_round=boost_round,
+                    prior_findings=prior_findings,
+                ),
+                cwd=worktree_dir,
+                json_schema=BOOST_ATTACK_SCHEMA,
+                phase="boost",
+                max_timeout_retries=1,
+            )
+        attack_data = attack_res.structured_output or {}
+        broken = bool(attack_data.get("broken", False))
+        severity = int(attack_data.get("severity", 5 if not broken else 2))
+        repro_summary = str(attack_data.get("repro_summary") or "").strip()
+        attack_md = str(attack_data.get("attack_markdown") or attack_res.response)
+
+        verdict = "BUG FOUND" if broken else "HELD FIRM"
+        gh.comment_on_pr(
+            repo_cfg.repo,
+            pr.number,
+            (
+                f"{BOT_MARKER}\n"
+                f"## Adversarial Boost Hunt — Round {boost_round}/{config.boost_rounds} "
+                f"(**{verdict}**, Severity: **{severity}/5**)\n\n"
+                f"{attack_md}\n\n"
+                f"{format_conversation_footer(attack_res.conversation_id, use_server=config.agy.use_server)}"
+            ),
+        )
+
+        if not broken:
+            passed = True
+            break
+
+        prior_findings = attack_md
+        if boost_round < config.boost_rounds:
+            LOG.info(
+                "PR #%s boost round %d found bug (severity=%d/5). Running fresh fixer session...",
+                pr.number,
+                boost_round,
+                severity,
+            )
+            agy.run_prompt(
+                prompt=build_boost_fix_prompt(
+                    repo=repo_cfg.repo,
+                    pr=pr,
+                    boost_round=boost_round,
+                    repro_summary=repro_summary or "Adversarial bug-hunt finding",
+                    attack_markdown=attack_md,
+                ),
+                cwd=worktree_dir,
+                phase="fix",
+            )
+            ensure_committed(
+                worktree_dir,
+                f"fix: address adversarial boost round {boost_round} findings for PR #{pr.number}",
+            )
+            push_branch(worktree_dir, pr.head_ref)
+            pushed_fixes = True
+
+    return passed, pushed_fixes, rounds_run
 
 
 @dataclass
@@ -589,6 +686,7 @@ def _implement_and_open_draft_pr(
             base_branch=base_branch,
             step_index=idx,
             total_steps=total_tickets,
+            browser_verify=ctx.repo_cfg.browser_verify,
         ),
         cwd=ctx.worktree_dir,
         phase="implement",
@@ -785,6 +883,43 @@ def _execute_ticket_step(
             stack_entry, s, ctx.run_state, ctx.state_store
         ),
     )
+
+    if passed_review and ctx.repo_cfg.boost_label in issue.labels:
+        boost_passed, _boost_pushed, boost_rounds_run = run_boost_loop(
+            config=ctx.config,
+            repo_cfg=ctx.repo_cfg,
+            pr=pr,
+            worktree_dir=ctx.worktree_dir,
+            base_ref=base_ref,
+            gh=ctx.gh,
+            agy=ctx.agy,
+        )
+        if not boost_passed:
+            stack_entry.status = "needs_human"
+            ctx.gh.add_pr_label(repo, pr.number, ctx.repo_cfg.needs_human_label)
+            ctx.gh.comment_on_pr(
+                repo,
+                pr.number,
+                (
+                    f"{BOT_MARKER}\n"
+                    f"@{issue.author} Adversarial boost hunt reached {boost_rounds_run} rounds "
+                    "with an unresolved bug finding. Pausing the stack here so remaining "
+                    "sub-tickets aren't stacked on top of it."
+                ),
+            )
+            sync_stack_tables(ctx.gh, repo, issue_number, ctx.run_state.stack)
+            return (
+                _HaltInfo(
+                    comment_summary=(
+                        "Paused stack — adversarial boost hunt found an unresolved bug "
+                        f"on PR #{pr.number} after {boost_rounds_run} round(s)."
+                    ),
+                    log_reason="adversarial boost found unresolved bug",
+                    notification_body=f"Boost hunt flagged an unresolved bug on PR #{pr.number}.",
+                ),
+                base_branch,
+                base_ref,
+            )
 
     if passed_review:
         stack_entry.status = "ready"

@@ -23,7 +23,21 @@ PHASE_NAMES: tuple[str, ...] = (
     "fix",
     "chat",
     "audit",
+    "boost",
+    "learn",
 )
+
+DEFAULT_BROWSER_CHECKS: tuple[str, ...] = ("console", "network", "layout")
+
+
+@dataclass(frozen=True)
+class BrowserVerifyConfig:
+    """Optional Chrome DevTools / `/browser` verification settings for web repos."""
+
+    enabled: bool = False
+    url: str | None = None
+    dev_command: str | None = None
+    checks: tuple[str, ...] = DEFAULT_BROWSER_CHECKS
 
 
 @dataclass(frozen=True)
@@ -52,6 +66,8 @@ class RepoConfig:
     plan_review_label: str = "ai-plan-review"
     plan_approved_label: str = "ai-plan-approved"
     audit_stack: bool = False
+    boost_label: str = "ai-boost"
+    browser_verify: BrowserVerifyConfig = field(default_factory=BrowserVerifyConfig)
 
 
 @dataclass(frozen=True)
@@ -90,6 +106,7 @@ class RunnerConfig:
     poll_interval_seconds: int = 60
     max_concurrent_issues: int = 1  # capped at 3; at most 1 active issue per repo
     max_review_rounds: int = 3
+    boost_rounds: int = 2
     min_passing_severity_score: int = 4  # 1=Critical .. 5=Minimal; >=4 passes
     notify_macos: bool = True
     cleanup_worktrees: bool = False  # keep worktrees for fast PR Q&A follow-ups
@@ -138,6 +155,32 @@ def load_config(path: Path | None = None) -> RunnerConfig:
         repo_slug = str(item["repo"]).strip()
         if "/" not in repo_slug:
             raise ValueError(f"Invalid repo slug '{repo_slug}'; expected 'owner/name'.")
+        bv_raw = item.get("browser_verify") or {}
+        if not isinstance(bv_raw, dict):
+            raise ValueError(f"`browser_verify` for '{repo_slug}' must be a JSON object.")
+        raw_checks = bv_raw.get("checks")
+        if raw_checks is None:
+            bv_checks = DEFAULT_BROWSER_CHECKS
+        elif isinstance(raw_checks, list):
+            bv_checks = tuple(
+                str(c).strip() for c in raw_checks if str(c).strip()
+            ) or DEFAULT_BROWSER_CHECKS
+        else:
+            raise ValueError(
+                f"`browser_verify.checks` for '{repo_slug}' must be a list of strings."
+            )
+        bv_url = bv_raw.get("url")
+        bv_dev_cmd = bv_raw.get("dev_command")
+        browser_verify = BrowserVerifyConfig(
+            enabled=bool(bv_raw.get("enabled", False)),
+            url=str(bv_url).strip() if bv_url is not None and str(bv_url).strip() else None,
+            dev_command=(
+                str(bv_dev_cmd).strip()
+                if bv_dev_cmd is not None and str(bv_dev_cmd).strip()
+                else None
+            ),
+            checks=bv_checks,
+        )
         repos.append(
             RepoConfig(
                 repo=repo_slug,
@@ -153,6 +196,8 @@ def load_config(path: Path | None = None) -> RunnerConfig:
                 plan_review_label=str(item.get("plan_review_label", "ai-plan-review")),
                 plan_approved_label=str(item.get("plan_approved_label", "ai-plan-approved")),
                 audit_stack=bool(item.get("audit_stack", False)),
+                boost_label=str(item.get("boost_label", "ai-boost")),
+                browser_verify=browser_verify,
             )
         )
 
@@ -223,6 +268,10 @@ def load_config(path: Path | None = None) -> RunnerConfig:
     if not 1 <= max_rounds <= 5:
         raise ValueError("`max_review_rounds` must be between 1 and 5.")
 
+    boost_rounds = int(raw.get("boost_rounds", 2))
+    if not 1 <= boost_rounds <= 5:
+        raise ValueError("`boost_rounds` must be between 1 and 5.")
+
     min_score = int(raw.get("min_passing_severity_score", 4))
     if not 1 <= min_score <= 5:
         raise ValueError("`min_passing_severity_score` must be between 1 and 5.")
@@ -245,6 +294,7 @@ def load_config(path: Path | None = None) -> RunnerConfig:
         poll_interval_seconds=poll_interval,
         max_concurrent_issues=max_concurrent,
         max_review_rounds=max_rounds,
+        boost_rounds=boost_rounds,
         min_passing_severity_score=min_score,
         notify_macos=bool(raw.get("notify_macos", True)),
         cleanup_worktrees=bool(raw.get("cleanup_worktrees", False)),

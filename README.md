@@ -131,6 +131,8 @@ agy-runner setup-labels
 | **Run one issue immediately** | `agy-runner run --repo owner/repo --issue 10 -v` |
 | **Resume an interrupted issue (skips completed steps)** | `agy-runner run --repo owner/repo --issue 10 --resume -v` |
 | **Run fresh-window `full-code-review` loop on one PR** | `agy-runner review --repo owner/repo --pr 15 -v` |
+| **Run adversarial bug hunt (`/boost` loop) on one PR** | `agy-runner boost --repo owner/repo --pr 15 -v` |
+| **Distill reusable rules from a PR (`/learn`)** | `agy-runner learn --repo owner/repo --pr 15 --write AGENTS.md` |
 | **Answer `/agy` comments on one PR now** | `agy-runner chat --repo owner/repo --pr 15 -v` |
 
 ### Running unit tests
@@ -145,7 +147,7 @@ python3 -m unittest discover -s tests -v
 
 ### Per-phase model, effort, and mode overrides (`agy.phases`)
 
-By default every phase uses the top-level `agy.model`, `agy.effort`, and `agy.mode`. You can override any of those per phase (`spec`, `tickets`, `implement`, `review`, `fix`, `chat`)—for example, implementing with one model and running `full-code-review` with a different model and higher reasoning effort for cross-model verification:
+By default every phase uses the top-level `agy.model`, `agy.effort`, and `agy.mode`. You can override any of those per phase (`spec`, `tickets`, `implement`, `review`, `fix`, `chat`, `audit`, `boost`, `learn`)—for example, implementing with one model and running `full-code-review` with a different model and higher reasoning effort for cross-model verification:
 
 ```json
 "agy": {
@@ -190,3 +192,36 @@ Run `agy-runner setup-labels` to create `ai-plan-review` and `ai-plan-approved` 
 ### Post-Stack Success Auditor (`audit_stack`)
 
 Set `"audit_stack": true` on any repo entry to run one final fresh, read-only audit (`phase: "audit"`) after all PRs in the stack pass individual reviews. It inspects the full combined diff (`default_branch...top_of_stack`) against the **parent issue specification**, checks for dropped requirements or cross-PR integration gaps, posts an audit report on the parent issue, and pauses with `ai-needs-human` if blocking gaps are found.
+
+### Browser Verification Hook (`browser_verify`)
+
+For web/frontend repositories, enable `browser_verify` on a repo entry to instruct both `implement` and `full-code-review` turns to run Chrome DevTools (`/browser`) checks against your app:
+
+```json
+"browser_verify": {
+  "enabled": true,
+  "url": "http://localhost:3000",
+  "dev_command": "npm run dev",
+  "checks": ["console", "network", "layout", "a11y"]
+}
+```
+
+### Adversarial Boost Bug Hunting (`ai-boost` / `/agy boost`)
+
+Run multi-round adversarial bug hunting (focused on race conditions, deadlocks, state corruption, and subtle edge cases—each fresh round tries to break the previous round's fix, bounded by `boost_rounds`, default `2`):
+
+* **Automatic per issue:** Add the **`ai-boost`** label alongside `ai-build` on high-risk issues (e.g. concurrency, auth, or migrations).
+* **On-demand via PR comment:** Comment `/agy boost` on any PR watched by `agy-runner` (fixes are automatically pushed and downstream PRs restacked).
+* **On-demand via CLI:** Run `agy-runner boost --repo owner/repo --pr <N>`.
+
+### Session Learning (`agy-runner learn`)
+
+Turn past review rounds and `/agy` human corrections into permanent repo rules so `agy-runner` stops repeating the same mistakes:
+
+```bash
+# Preview distilled rules in your terminal:
+agy-runner learn --repo owner/repo --pr 15
+
+# Append distilled rules directly to AGENTS.md (or any rules file):
+agy-runner learn --repo owner/repo --pr 15 --write ~/code/my-app/AGENTS.md
+```

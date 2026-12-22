@@ -16,7 +16,13 @@ from .config import DEFAULT_CONFIG_PATH, DEFAULT_DATA_DIR, RunnerConfig, load_co
 from .github import GitHubClient
 from .logging_utils import setup_logging
 from .pipeline import run_issue_pipeline
-from .pr_chat import handle_pr_comment, matches_chat_trigger, run_pr_review_only
+from .pr_chat import (
+    handle_pr_comment,
+    matches_chat_trigger,
+    run_pr_boost_only,
+    run_pr_learn,
+    run_pr_review_only,
+)
 from .stack import BOT_MARKER
 from .state import StateStore
 from .watcher import poll_once, watch_forever
@@ -40,6 +46,7 @@ LABEL_SPECS = (
     ("needs_human_label", "D93F0B", "agy-runner paused and needs your input"),
     ("plan_review_label", "C5DEF5", "agy-runner paused after spec/tickets awaiting human plan review"),
     ("plan_approved_label", "006B75", "Approve spec/tickets so agy-runner resumes building stacked PRs"),
+    ("boost_label", "B60205", "Run multi-round adversarial boost bug hunting on every PR in this issue"),
     ("pr_label", "5319E7", "PR created by agy-runner (watched for /agy comments)"),
 )
 
@@ -68,6 +75,13 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 "plan_review_label": "ai-plan-review",
                 "plan_approved_label": "ai-plan-approved",
                 "audit_stack": False,
+                "boost_label": "ai-boost",
+                "browser_verify": {
+                    "enabled": False,
+                    "url": None,
+                    "dev_command": None,
+                    "checks": ["console", "network", "layout"],
+                },
             }
         ],
         "agy": {
@@ -84,6 +98,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "poll_interval_seconds": 60,
         "max_concurrent_issues": 1,
         "max_review_rounds": 3,
+        "boost_rounds": 2,
         "min_passing_severity_score": 4,
         "notify_macos": True,
         "cleanup_worktrees": False,
@@ -201,6 +216,16 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
             print(f"  [MISSING] {skill} ({skill_md})")
             ok = False
 
+    if cfg and any(r.browser_verify.enabled for r in cfg.repos):
+        bv_skill = skills_dir / "browser-testing-with-devtools" / "SKILL.md"
+        if bv_skill.exists():
+            print("  [OK] browser-testing-with-devtools (browser_verify enabled)")
+        else:
+            print(
+                f"  [WARN] browser_verify is enabled, but optional skill "
+                f"`browser-testing-with-devtools` was not found at {bv_skill}"
+            )
+
     print("\nDoctor result:", "ALL CHECKS PASSED" if ok else "ACTION NEEDED")
     return 0 if ok else 1
 
@@ -259,6 +284,59 @@ def _cmd_review(args: argparse.Namespace) -> int:
     )
     print(f"PR #{args.pr} review finished: score={score}/5, passed={passed}")
     return 0 if passed else 2
+
+
+def _cmd_boost(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config).expanduser())
+    repo_cfg = cfg.get_repo(args.repo)
+    gh = GitHubClient()
+    agy = AgyClient(cfg.agy)
+    store = StateStore(cfg.data_dir / "state.json")
+
+    passed, pushed_fixes, rounds_run = run_pr_boost_only(
+        config=cfg,
+        repo_cfg=repo_cfg,
+        pr_number=args.pr,
+        gh=gh,
+        agy=agy,
+        state_store=store,
+    )
+    print(
+        f"PR #{args.pr} boost finished in {rounds_run} round(s): "
+        f"passed={passed}, pushed_fixes={pushed_fixes}"
+    )
+    return 0 if passed else 2
+
+
+def _cmd_learn(args: argparse.Namespace) -> int:
+    cfg = load_config(Path(args.config).expanduser())
+    repo_cfg = cfg.get_repo(args.repo)
+    gh = GitHubClient()
+    agy = AgyClient(cfg.agy)
+    store = StateStore(cfg.data_dir / "state.json")
+
+    write_path = Path(args.write) if args.write else None
+    result = run_pr_learn(
+        config=cfg,
+        repo_cfg=repo_cfg,
+        pr_number=args.pr,
+        gh=gh,
+        agy=agy,
+        state_store=store,
+        write_path=write_path,
+    )
+    print(f"Summary: {result.get('summary', '')}")
+    if result.get("has_learnings") and result.get("rules_markdown"):
+        print("\nDistilled rules:\n")
+        print(result["rules_markdown"])
+        targets = result.get("suggested_targets") or []
+        if targets:
+            print("\nSuggested targets:", ", ".join(str(t) for t in targets))
+        if result.get("written_to"):
+            print(f"\nAppended learnings to: {result['written_to']}")
+    else:
+        print("No reusable learnings extracted from this PR.")
+    return 0
 
 
 def _cmd_chat(args: argparse.Namespace) -> int:
@@ -431,6 +509,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--repo", required=True, help="Repo slug (owner/name)")
     p_rev.add_argument("--pr", required=True, type=int, help="Pull request number")
     p_rev.set_defaults(func=_cmd_review)
+
+    p_boost = sub.add_parser("boost", parents=[common], help="Run multi-round adversarial bug hunting on an existing PR")
+    p_boost.add_argument("--repo", required=True, help="Repo slug (owner/name)")
+    p_boost.add_argument("--pr", required=True, type=int, help="Pull request number")
+    p_boost.set_defaults(func=_cmd_boost)
+
+    p_learn = sub.add_parser("learn", parents=[common], help="Distill reusable repo rules/skills from a PR's reviews and /agy feedback")
+    p_learn.add_argument("--repo", required=True, help="Repo slug (owner/name)")
+    p_learn.add_argument("--pr", required=True, type=int, help="Pull request number")
+    p_learn.add_argument("--write", help="Optional markdown file (e.g. AGENTS.md) to append distilled rules to")
+    p_learn.set_defaults(func=_cmd_learn)
 
     p_chat = sub.add_parser("chat", parents=[common], help="Check and answer /agy comments on one PR")
     p_chat.add_argument("--repo", required=True, help="Repo slug (owner/name)")
