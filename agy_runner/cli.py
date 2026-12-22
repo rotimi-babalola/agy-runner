@@ -38,6 +38,8 @@ LABEL_SPECS = (
     ("in_progress_label", "FBCA04", "agy-runner is currently working on this issue"),
     ("done_label", "0E8A16", "agy-runner stacked PRs passed review and are ready to test"),
     ("needs_human_label", "D93F0B", "agy-runner paused and needs your input"),
+    ("plan_review_label", "C5DEF5", "agy-runner paused after spec/tickets awaiting human plan review"),
+    ("plan_approved_label", "006B75", "Approve spec/tickets so agy-runner resumes building stacked PRs"),
     ("pr_label", "5319E7", "PR created by agy-runner (watched for /agy comments)"),
 )
 
@@ -62,6 +64,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
                 "needs_human_label": "ai-needs-human",
                 "pr_label": "ai-pr",
                 "pr_chat_trigger": "/agy",
+                "require_plan_approval": False,
+                "plan_review_label": "ai-plan-review",
+                "plan_approved_label": "ai-plan-approved",
+                "audit_stack": False,
             }
         ],
         "agy": {
@@ -229,7 +235,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
         resume=args.resume,
     )
     print(f"Finished {repo_cfg.repo}#{args.issue} with status: {state.status}")
-    return 0 if state.status in {"ready", "running", "completed"} else 2
+    return (
+        0
+        if state.status in {"ready", "running", "completed", "awaiting_plan_approval"}
+        else 2
+    )
 
 
 def _cmd_review(args: argparse.Namespace) -> int:

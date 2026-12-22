@@ -176,3 +176,17 @@ agy agentview
 ```
 
 Every PR review comment, `/agy` reply, and failure diagnostic also includes a copy-pasteable `agy --conversation <id>` (or `agy --server --conversation <id>`) resume command so you can jump straight into any session locally. Run `agy-runner doctor` to verify that the shared server is reachable when `use_server` is enabled.
+
+### Plan Approval Gate (`require_plan_approval`)
+
+Set `"require_plan_approval": true` on any repo entry to pause right after `to-spec` and `to-tickets` finish (before writing any code or opening PRs):
+
+1. `agy-runner` updates the parent spec, creates the ordered sub-tickets, swaps the label to **`ai-plan-review`**, and notifies you.
+2. You review or tweak the spec/sub-tickets on GitHub.
+3. Add the **`ai-plan-approved`** label (or run `agy-runner run --repo owner/repo --issue <N> --resume`) and `agy-runner` immediately resumes into Phase 3 to build the stacked PRs.
+
+Run `agy-runner setup-labels` to create `ai-plan-review` and `ai-plan-approved` on your repos.
+
+### Post-Stack Success Auditor (`audit_stack`)
+
+Set `"audit_stack": true` on any repo entry to run one final fresh, read-only audit (`phase: "audit"`) after all PRs in the stack pass individual reviews. It inspects the full combined diff (`default_branch...top_of_stack`) against the **parent issue specification**, checks for dropped requirements or cross-PR integration gaps, posts an audit report on the parent issue, and pauses with `ai-needs-human` if blocking gaps are found.

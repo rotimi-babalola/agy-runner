@@ -22,6 +22,7 @@ PHASE_NAMES: tuple[str, ...] = (
     "review",
     "fix",
     "chat",
+    "audit",
 )
 
 
@@ -47,6 +48,10 @@ class RepoConfig:
     needs_human_label: str = "ai-needs-human"
     pr_label: str = "ai-pr"
     pr_chat_trigger: str = "/agy"
+    require_plan_approval: bool = False
+    plan_review_label: str = "ai-plan-review"
+    plan_approved_label: str = "ai-plan-approved"
+    audit_stack: bool = False
 
 
 @dataclass(frozen=True)
@@ -144,6 +149,10 @@ def load_config(path: Path | None = None) -> RunnerConfig:
                 needs_human_label=str(item.get("needs_human_label", "ai-needs-human")),
                 pr_label=str(item.get("pr_label", "ai-pr")),
                 pr_chat_trigger=str(item.get("pr_chat_trigger", "/agy")),
+                require_plan_approval=bool(item.get("require_plan_approval", False)),
+                plan_review_label=str(item.get("plan_review_label", "ai-plan-review")),
+                plan_approved_label=str(item.get("plan_approved_label", "ai-plan-approved")),
+                audit_stack=bool(item.get("audit_stack", False)),
             )
         )
 

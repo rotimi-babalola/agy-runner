@@ -10,7 +10,11 @@
       "done_label": "ai-ready-for-review",
       "needs_human_label": "ai-needs-human",
       "pr_label": "ai-pr",
-      "pr_chat_trigger": "/agy"
+      "pr_chat_trigger": "/agy",
+      "require_plan_approval": false,
+      "plan_review_label": "ai-plan-review",
+      "plan_approved_label": "ai-plan-approved",
+      "audit_stack": false
     }
   ],
   "agy": {
