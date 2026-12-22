@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .agy import AgyClient
+from .agy import AgyClient, format_conversation_footer
 from .config import RepoConfig, RunnerConfig
 from .git_ops import (
     checkout_branch,
@@ -151,7 +151,7 @@ def review_and_fix_pr(
                 f"## Fresh-Window Full Code Review — Round {review_round}/{config.max_review_rounds} "
                 f"(Score: **{last_score}/5**)\n\n"
                 f"{review_md}\n\n"
-                f"<sub>Antigravity conversation: `{review_res.conversation_id or 'n/a'}`</sub>"
+                f"{format_conversation_footer(review_res.conversation_id, use_server=config.agy.use_server)}"
             ),
         )
 
@@ -457,7 +457,8 @@ def _implement_and_open_draft_pr(
     if not has_commits_ahead(ctx.worktree_dir, base_ref):
         raise RuntimeError(
             impl_res.format_diagnostic(
-                f"Implement step produced no commits for sub-ticket #{sub_num}"
+                f"Implement step produced no commits for sub-ticket #{sub_num}",
+                use_server=ctx.config.agy.use_server,
             )
         )
 

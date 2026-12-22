@@ -160,3 +160,19 @@ By default every phase uses the top-level `agy.model`, `agy.effort`, and `agy.mo
 ```
 
 Read-only phases (`spec`, `tickets`, and `review`) are also wrapped in a git working-tree guard that automatically restores the worktree and fails loudly if a read-only turn ever modifies or commits repository files. You can also opt into `"mode": "plan"` on a phase if desired (note: `mode: "plan"` is not forced by default on `review` because headless `agy -p --mode plan` can pause for plan approval depending on CLI version).
+
+### Live Monitoring & Remote Control (`agy.use_server`)
+
+Set `"use_server": true` under `agy` to pass `--server` on every `agy -p` turn so runs attach to Antigravity's shared local server instead of isolated one-off processes:
+
+```bash
+# Start the shared local server (or use remote-control, which doubles as the server):
+agy server start
+# Or steer sessions from your phone as well:
+agy remote-control start
+
+# Watch all live agy-runner turns across repos in real time:
+agy agentview
+```
+
+Every PR review comment, `/agy` reply, and failure diagnostic also includes a copy-pasteable `agy --conversation <id>` (or `agy --server --conversation <id>`) resume command so you can jump straight into any session locally. Run `agy-runner doctor` to verify that the shared server is reachable when `use_server` is enabled.

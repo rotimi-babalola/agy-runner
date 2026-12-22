@@ -70,12 +70,14 @@ class AgyResult:
         *,
         max_response_chars: int = 700,
         max_stderr_chars: int = 400,
+        use_server: bool = False,
     ) -> str:
         """Format an actionable diagnostic report for an unexpected `agy -p` outcome."""
         conv_id = _clean_conversation_id(self.conversation_id) or "unknown"
         parts = [f"{headline} (conv={conv_id})."]
         cleaned_response = self.response.strip()
         transcript = transcript_path_for(self.conversation_id)
+        resume_cmd = resume_command_for(self.conversation_id, use_server=use_server)
         if cleaned_response:
             preview = cleaned_response[:max_response_chars]
             if len(cleaned_response) > max_response_chars:
@@ -85,6 +87,8 @@ class AgyResult:
                 parts.append(f"Transcript: `{transcript}`")
         else:
             parts.append(format_empty_response_hint(self.status, self.conversation_id))
+        if resume_cmd:
+            parts.append(f"Resume: `{resume_cmd}`")
         stderr_note = _format_stderr_note(self.stderr, max_chars=max_stderr_chars)
         if stderr_note:
             parts.append(stderr_note.lstrip("\n"))
@@ -131,6 +135,36 @@ def transcript_path_for(conversation_id: str | None) -> str | None:
     return (
         f"~/.gemini/antigravity-cli/brain/{cleaned}"
         "/.system_generated/logs/transcript.jsonl"
+    )
+
+
+def resume_command_for(
+    conversation_id: str | None,
+    *,
+    binary: str = "agy",
+    use_server: bool = False,
+) -> str | None:
+    """Return a copy-pasteable CLI command to resume `conversation_id`, if known."""
+    cleaned = _clean_conversation_id(conversation_id)
+    if not cleaned:
+        return None
+    server_flag = " --server" if use_server else ""
+    return f"{binary}{server_flag} --conversation {cleaned}"
+
+
+def format_conversation_footer(
+    conversation_id: str | None,
+    *,
+    use_server: bool = False,
+) -> str:
+    """Render a compact PR/issue comment footer with conversation ID and resume hint."""
+    cleaned = _clean_conversation_id(conversation_id)
+    if not cleaned:
+        return "<sub>Antigravity conversation: `n/a`</sub>"
+    resume_cmd = resume_command_for(cleaned, use_server=use_server)
+    return (
+        f"<sub>Antigravity conversation: `{cleaned}` "
+        f"— resume with `{resume_cmd}`</sub>"
     )
 
 
@@ -200,9 +234,10 @@ def _build_run_error(
     detail_lines: list[str] | None = None,
     stderr: str = "",
     stdout: str = "",
-    max_stderr_chars: int = 500,
-    max_stdout_chars: int = 350,
-    max_error_chars: int = 300,
+    max_stderr_chars: int = 440,
+    max_stdout_chars: int = 330,
+    max_error_chars: int = 280,
+    use_server: bool = False,
 ) -> AgyRunError:
     """Build a structured, budget-safe `AgyRunError` with transcript surfaced first."""
     header = (
@@ -214,6 +249,9 @@ def _build_run_error(
     transcript = transcript_path_for(meta.conversation_id)
     if transcript:
         parts.append(f"Transcript: `{transcript}`")
+    resume_cmd = resume_command_for(meta.conversation_id, use_server=use_server)
+    if resume_cmd:
+        parts.append(f"Resume: `{resume_cmd}`")
     if meta.short_error:
         parts.append(f"Error: {_truncate_preview(meta.short_error, max_error_chars)}")
     if detail_lines:
@@ -238,7 +276,7 @@ def _build_run_error(
 
 
 def _build_nonzero_exit_error(
-    returncode: int, stdout: str, stderr: str
+    returncode: int, stdout: str, stderr: str, *, use_server: bool = False
 ) -> AgyRunError:
     """Build a structured `AgyRunError` with transcript hint and timeout classification."""
     cleaned_stdout = stdout.strip()
@@ -250,6 +288,7 @@ def _build_nonzero_exit_error(
         exit_code=returncode,
         stderr=stderr,
         stdout=cleaned_stdout,
+        use_server=use_server,
     )
 
 
@@ -481,6 +520,8 @@ class AgyClient:
             cmd.append("--sandbox")
         if self.config.dangerously_skip_permissions:
             cmd.append("--dangerously-skip-permissions")
+        if self.config.use_server:
+            cmd.append("--server")
         if schema_file is not None:
             cmd.extend(["--json-schema", str(schema_file)])
         return cmd
@@ -500,7 +541,12 @@ class AgyClient:
             check=False,
         )
         if proc.returncode != 0:
-            raise _build_nonzero_exit_error(proc.returncode, proc.stdout, proc.stderr)
+            raise _build_nonzero_exit_error(
+                proc.returncode,
+                proc.stdout,
+                proc.stderr,
+                use_server=self.config.use_server,
+            )
         return parse_agy_json_output(
             proc.stdout,
             expect_structured=expect_structured,
