@@ -138,3 +138,25 @@ agy-runner setup-labels
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+---
+
+## Configuration Options
+
+### Per-phase model, effort, and mode overrides (`agy.phases`)
+
+By default every phase uses the top-level `agy.model`, `agy.effort`, and `agy.mode`. You can override any of those per phase (`spec`, `tickets`, `implement`, `review`, `fix`, `chat`)—for example, implementing with one model and running `full-code-review` with a different model and higher reasoning effort for cross-model verification:
+
+```json
+"agy": {
+  "model": null,
+  "effort": "high",
+  "mode": "auto",
+  "phases": {
+    "implement": { "effort": "high" },
+    "review": { "model": "gemini-4-neon", "effort": "xhigh" }
+  }
+}
+```
+
+Read-only phases (`spec`, `tickets`, and `review`) are also wrapped in a git working-tree guard that automatically restores the worktree and fails loudly if a read-only turn ever modifies or commits repository files. You can also opt into `"mode": "plan"` on a phase if desired (note: `mode: "plan"` is not forced by default on `review` because headless `agy -p --mode plan` can pause for plan approval depending on CLI version).

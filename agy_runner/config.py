@@ -11,6 +11,28 @@ DEFAULT_SKILLS_DIR = Path.home() / ".agents" / "skills"
 DEFAULT_DATA_DIR = Path.home() / ".agy-runner"
 DEFAULT_CONFIG_PATH = DEFAULT_DATA_DIR / "config.json"
 
+VALID_EFFORTS: frozenset[str] = frozenset(
+    {"none", "low", "medium", "high", "xhigh", "max"}
+)
+VALID_MODES: frozenset[str] = frozenset({"auto", "accept-edits", "plan"})
+PHASE_NAMES: tuple[str, ...] = (
+    "spec",
+    "tickets",
+    "implement",
+    "review",
+    "fix",
+    "chat",
+)
+
+
+@dataclass(frozen=True)
+class PhaseConfig:
+    """Optional per-phase overrides for `agy -p` model, effort, and mode."""
+
+    model: str | None = None
+    effort: str | None = None
+    mode: str | None = None
+
 
 @dataclass(frozen=True)
 class RepoConfig:
@@ -39,6 +61,16 @@ class AgyConfig:
     dangerously_skip_permissions: bool = False
     print_timeout: str = "25m"
     skills_dir: Path = DEFAULT_SKILLS_DIR
+    phases: dict[str, PhaseConfig] = field(default_factory=dict)
+
+    def for_phase(self, phase: str | None) -> PhaseConfig:
+        """Return effective `(model, effort, mode)` for `phase`, falling back to defaults."""
+        override = self.phases.get(phase) if phase else None
+        return PhaseConfig(
+            model=override.model if (override and override.model is not None) else self.model,
+            effort=override.effort if (override and override.effort is not None) else self.effort,
+            mode=override.mode if (override and override.mode is not None) else self.mode,
+        )
 
 
 @dataclass(frozen=True)
@@ -115,11 +147,56 @@ def load_config(path: Path | None = None) -> RunnerConfig:
         )
 
     agy_raw = raw.get("agy") or {}
+    top_effort = agy_raw.get("effort", "high")
+    if top_effort is not None:
+        top_effort = str(top_effort).strip() or None
+        if top_effort is not None and top_effort not in VALID_EFFORTS:
+            raise ValueError(
+                f"Invalid agy.effort '{top_effort}'; expected one of: {', '.join(sorted(VALID_EFFORTS))}."
+            )
+    top_mode = str(agy_raw.get("mode", "auto")).strip()
+    if top_mode not in VALID_MODES:
+        raise ValueError(
+            f"Invalid agy.mode '{top_mode}'; expected one of: {', '.join(sorted(VALID_MODES))}."
+        )
+
+    phases_raw = agy_raw.get("phases") or {}
+    if not isinstance(phases_raw, dict):
+        raise ValueError("`agy.phases` must be a JSON object keyed by phase name.")
+    phases: dict[str, PhaseConfig] = {}
+    for phase_name, phase_val in phases_raw.items():
+        if phase_name not in PHASE_NAMES:
+            raise ValueError(
+                f"Unknown phase '{phase_name}' in `agy.phases`; expected one of: {', '.join(PHASE_NAMES)}."
+            )
+        if not isinstance(phase_val, dict):
+            raise ValueError(f"`agy.phases.{phase_name}` must be a JSON object.")
+        p_model = phase_val.get("model")
+        if p_model is not None:
+            p_model = str(p_model).strip() or None
+        p_effort = phase_val.get("effort")
+        if p_effort is not None:
+            p_effort = str(p_effort).strip() or None
+            if p_effort is not None and p_effort not in VALID_EFFORTS:
+                raise ValueError(
+                    f"Invalid agy.phases.{phase_name}.effort '{p_effort}'; "
+                    f"expected one of: {', '.join(sorted(VALID_EFFORTS))}."
+                )
+        p_mode = phase_val.get("mode")
+        if p_mode is not None:
+            p_mode = str(p_mode).strip() or None
+            if p_mode is not None and p_mode not in VALID_MODES:
+                raise ValueError(
+                    f"Invalid agy.phases.{phase_name}.mode '{p_mode}'; "
+                    f"expected one of: {', '.join(sorted(VALID_MODES))}."
+                )
+        phases[phase_name] = PhaseConfig(model=p_model, effort=p_effort, mode=p_mode)
+
     agy_cfg = AgyConfig(
         binary=str(agy_raw.get("binary", "agy")),
         model=agy_raw.get("model"),
-        effort=agy_raw.get("effort", "high"),
-        mode=str(agy_raw.get("mode", "auto")),
+        effort=top_effort,
+        mode=top_mode,
         sandbox=bool(agy_raw.get("sandbox", True)),
         dangerously_skip_permissions=bool(
             agy_raw.get("dangerously_skip_permissions", False)
@@ -128,6 +205,7 @@ def load_config(path: Path | None = None) -> RunnerConfig:
         skills_dir=_expand_path(agy_raw["skills_dir"])
         if "skills_dir" in agy_raw
         else DEFAULT_SKILLS_DIR,
+        phases=phases,
     )
 
     max_rounds = int(raw.get("max_review_rounds", 3))
