@@ -112,7 +112,8 @@ class TestPlanApprovalGateAndStackAudit(unittest.TestCase):
             self.assertEqual(result.status, "awaiting_plan_approval")
             self.assertEqual(len(result.tickets), 2)
             self.assertEqual(result.stack, [])
-            self.assertTrue(result.can_auto_resume)
+            # Must NOT auto-resume on trigger_label (only explicit plan_approved_label resumes)
+            self.assertFalse(result.can_auto_resume)
             gh.create_draft_pr.assert_not_called()
 
             # Last label swap adds ai-plan-review and removes ai-in-progress
@@ -126,7 +127,7 @@ class TestPlanApprovalGateAndStackAudit(unittest.TestCase):
 
     @patch("agy_runner.watcher.reconcile_merged_stacks")
     @patch("agy_runner.watcher.run_issue_pipeline")
-    def test_watcher_resumes_when_plan_approved_label_added(
+    def test_watcher_resumes_only_on_plan_approved_and_never_bypasses_gate_on_trigger(
         self, mock_pipeline: MagicMock, _mock_reconcile: MagicMock
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
@@ -145,34 +146,44 @@ class TestPlanApprovalGateAndStackAudit(unittest.TestCase):
             gh = MagicMock()
             gh.list_open_prs_by_label.return_value = []
 
-            def _list_issues(_repo: str, label: str) -> list[GitHubIssue]:
-                if label == "ai-plan-approved":
-                    return [
-                        GitHubIssue(
-                            10,
-                            "Add billing",
-                            "Spec",
-                            "https://x/10",
-                            "alice",
-                            ("ai-plan-review", "ai-plan-approved"),
-                        )
-                    ]
-                return []
-
-            gh.list_labeled_issues.side_effect = _list_issues
+            # 1. Re-applying ai-build while awaiting approval must NOT set resume=True
+            gh.list_labeled_issues.side_effect = lambda _repo, label: (
+                [GitHubIssue(10, "Add billing", "Spec", "https://x/10", "alice", ("ai-build", "ai-plan-review"))]
+                if label == "ai-build"
+                else []
+            )
             poll_once(config=cfg, gh=gh, agy=MagicMock(), state_store=store)
+            mock_pipeline.assert_called_once()
+            self.assertFalse(mock_pipeline.call_args.kwargs["resume"])
 
+            # 2. Applying ai-plan-approved to an unplanned issue is ignored safely
+            mock_pipeline.reset_mock()
+            gh.list_labeled_issues.side_effect = lambda _repo, label: (
+                [GitHubIssue(99, "Unplanned", "Body", "https://x/99", "alice", ("ai-plan-approved",))]
+                if label == "ai-plan-approved"
+                else []
+            )
+            poll_once(config=cfg, gh=gh, agy=MagicMock(), state_store=store)
+            mock_pipeline.assert_not_called()
+
+            # 3. Applying ai-plan-approved on the awaiting issue resumes with resume=True
+            gh.list_labeled_issues.side_effect = lambda _repo, label: (
+                [GitHubIssue(10, "Add billing", "Spec", "https://x/10", "alice", ("ai-plan-review", "ai-plan-approved"))]
+                if label == "ai-plan-approved"
+                else []
+            )
+            poll_once(config=cfg, gh=gh, agy=MagicMock(), state_store=store)
             mock_pipeline.assert_called_once()
             self.assertEqual(mock_pipeline.call_args.kwargs["issue_number"], 10)
             self.assertTrue(mock_pipeline.call_args.kwargs["resume"])
 
-    @patch("agy_runner.pipeline.checkout_existing_remote_branch")
+    @patch("agy_runner.pr_gates.checkout_existing_remote_branch")
     @patch("agy_runner.pipeline.push_branch")
     @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
-    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pr_gates.has_uncommitted_changes", return_value=False)
     @patch("agy_runner.pipeline.checkout_branch")
     @patch("agy_runner.pipeline.ensure_worktree")
-    def test_post_stack_audit_passes_and_marks_ready(
+    def test_post_stack_audit_passes_and_marks_ready_after_audit(
         self,
         _mock_wt: MagicMock,
         _mock_checkout: MagicMock,
@@ -246,18 +257,19 @@ class TestPlanApprovalGateAndStackAudit(unittest.TestCase):
 
             self.assertEqual(result.status, "ready")
             mock_checkout_remote.assert_called_once()
+            gh.mark_pr_ready.assert_called_once_with("alice/app", 50)
             self.assertEqual(agy.run_prompt.call_args_list[-1].kwargs.get("phase"), "audit")
             self.assertEqual(agy.run_prompt.call_args_list[-1].kwargs.get("max_timeout_retries"), 1)
             comments = [c.args[2] for c in gh.comment_on_issue.call_args_list]
             self.assertTrue(any("Post-Stack Success Audit — **PASSED**" in c for c in comments))
 
-    @patch("agy_runner.pipeline.checkout_existing_remote_branch")
+    @patch("agy_runner.pr_gates.checkout_existing_remote_branch")
     @patch("agy_runner.pipeline.push_branch")
     @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
-    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pr_gates.has_uncommitted_changes", return_value=False)
     @patch("agy_runner.pipeline.checkout_branch")
     @patch("agy_runner.pipeline.ensure_worktree")
-    def test_post_stack_audit_failure_halts_with_needs_human(
+    def test_post_stack_audit_failure_halts_with_needs_human_and_keeps_pr_draft(
         self,
         _mock_wt: MagicMock,
         _mock_checkout: MagicMock,
@@ -330,6 +342,8 @@ class TestPlanApprovalGateAndStackAudit(unittest.TestCase):
             )
 
             self.assertEqual(result.status, "needs_human")
+            # Draft PR must remain Draft when post-stack audit fails!
+            gh.mark_pr_ready.assert_not_called()
             last_label_call = gh.update_issue_labels.call_args_list[-1]
             self.assertEqual(last_label_call.kwargs["add"], ["ai-needs-human"])
             comments = [c.args[2] for c in gh.comment_on_issue.call_args_list]

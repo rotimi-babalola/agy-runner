@@ -7,12 +7,13 @@ import logging
 import re
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
 
-from .config import AgyConfig
+from .config import READONLY_PHASES, AgyConfig, PhaseConfig
+from .git_ops import guard_readonly_worktree
 
 LOG = logging.getLogger(__name__)
 _STDERR_TIMEOUT_PREFIXES = ("[agy] print timeout", "error: print timeout")
@@ -70,6 +71,7 @@ class AgyResult:
         *,
         max_response_chars: int = 700,
         max_stderr_chars: int = 400,
+        binary: str = "agy",
         use_server: bool = False,
     ) -> str:
         """Format an actionable diagnostic report for an unexpected `agy -p` outcome."""
@@ -77,7 +79,9 @@ class AgyResult:
         parts = [f"{headline} (conv={conv_id})."]
         cleaned_response = self.response.strip()
         transcript = transcript_path_for(self.conversation_id)
-        resume_cmd = resume_command_for(self.conversation_id, use_server=use_server)
+        resume_cmd = resume_command_for(
+            self.conversation_id, binary=binary, use_server=use_server
+        )
         if cleaned_response:
             preview = cleaned_response[:max_response_chars]
             if len(cleaned_response) > max_response_chars:
@@ -155,13 +159,14 @@ def resume_command_for(
 def format_conversation_footer(
     conversation_id: str | None,
     *,
+    binary: str = "agy",
     use_server: bool = False,
 ) -> str:
     """Render a compact PR/issue comment footer with conversation ID and resume hint."""
     cleaned = _clean_conversation_id(conversation_id)
     if not cleaned:
         return "<sub>Antigravity conversation: `n/a`</sub>"
-    resume_cmd = resume_command_for(cleaned, use_server=use_server)
+    resume_cmd = resume_command_for(cleaned, binary=binary, use_server=use_server)
     return (
         f"<sub>Antigravity conversation: `{cleaned}` "
         f"— resume with `{resume_cmd}`</sub>"
@@ -237,6 +242,7 @@ def _build_run_error(
     max_stderr_chars: int = 440,
     max_stdout_chars: int = 330,
     max_error_chars: int = 280,
+    binary: str = "agy",
     use_server: bool = False,
 ) -> AgyRunError:
     """Build a structured, budget-safe `AgyRunError` with transcript surfaced first."""
@@ -249,7 +255,9 @@ def _build_run_error(
     transcript = transcript_path_for(meta.conversation_id)
     if transcript:
         parts.append(f"Transcript: `{transcript}`")
-    resume_cmd = resume_command_for(meta.conversation_id, use_server=use_server)
+    resume_cmd = resume_command_for(
+        meta.conversation_id, binary=binary, use_server=use_server
+    )
     if resume_cmd:
         parts.append(f"Resume: `{resume_cmd}`")
     if meta.short_error:
@@ -276,7 +284,12 @@ def _build_run_error(
 
 
 def _build_nonzero_exit_error(
-    returncode: int, stdout: str, stderr: str, *, use_server: bool = False
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    *,
+    binary: str = "agy",
+    use_server: bool = False,
 ) -> AgyRunError:
     """Build a structured `AgyRunError` with transcript hint and timeout classification."""
     cleaned_stdout = stdout.strip()
@@ -288,6 +301,7 @@ def _build_nonzero_exit_error(
         exit_code=returncode,
         stderr=stderr,
         stdout=cleaned_stdout,
+        binary=binary,
         use_server=use_server,
     )
 
@@ -331,7 +345,12 @@ def _format_stderr_note(stderr: str, *, max_chars: int = 600) -> str:
 
 
 def parse_agy_json_output(
-    stdout: str, expect_structured: bool = False, *, stderr: str = ""
+    stdout: str,
+    expect_structured: bool = False,
+    *,
+    stderr: str = "",
+    binary: str = "agy",
+    use_server: bool = False,
 ) -> AgyResult:
     """Parse `agy -p --output-format json` stdout, with resilient fallbacks."""
     text = stdout.strip()
@@ -341,6 +360,8 @@ def parse_agy_json_output(
             "`agy -p` produced empty stdout",
             meta=meta,
             stderr=stderr,
+            binary=binary,
+            use_server=use_server,
         )
 
     # Some environments may emit non-JSON prefix lines before the final JSON object.
@@ -353,6 +374,8 @@ def parse_agy_json_output(
                 meta=meta,
                 stderr=stderr,
                 stdout=text,
+                binary=binary,
+                use_server=use_server,
             )
         return AgyResult(
             response=text,
@@ -376,6 +399,8 @@ def parse_agy_json_output(
             f"`agy -p` finished with non-success status '{status}'",
             meta=meta,
             stderr=stderr,
+            binary=binary,
+            use_server=use_server,
         )
 
     conv_id = _clean_conversation_id(envelope.get("conversation_id"))
@@ -408,6 +433,8 @@ def parse_agy_json_output(
             detail_lines=detail_lines,
             stderr=stderr,
             max_stderr_chars=350,
+            binary=binary,
+            use_server=use_server,
         )
 
     return AgyResult(
@@ -479,28 +506,30 @@ class AgyClient:
     def __init__(self, config: AgyConfig) -> None:
         self.config = config
 
+    def resume_command(self, conversation_id: str | None) -> str | None:
+        """Return a resume command bound to this client's binary and `--server` setting."""
+        return resume_command_for(
+            conversation_id,
+            binary=self.config.binary,
+            use_server=self.config.use_server,
+        )
+
+    def format_footer(self, conversation_id: str | None) -> str:
+        """Render a PR/issue comment footer bound to this client's CLI config."""
+        return format_conversation_footer(
+            conversation_id,
+            binary=self.config.binary,
+            use_server=self.config.use_server,
+        )
+
     def _build_command(
         self,
         *,
         prompt: str,
-        phase: str | None = None,
-        model_override: str | None = None,
-        effort_override: str | None = None,
-        mode_override: str | None = None,
+        resolved: PhaseConfig,
         schema_file: Path | None = None,
     ) -> list[str]:
-        resolved = self.config.for_phase(phase)
-        effective_model = (
-            model_override if model_override is not None else resolved.model
-        )
-        effective_effort = (
-            effort_override if effort_override is not None else resolved.effort
-        )
-        effective_mode = (
-            mode_override
-            if mode_override is not None
-            else (resolved.mode or self.config.mode)
-        )
+        effective_mode = resolved.mode or self.config.mode
         cmd = [
             self.config.binary,
             "-p",
@@ -512,10 +541,10 @@ class AgyClient:
             "--print-timeout",
             self.config.print_timeout,
         ]
-        if effective_model:
-            cmd.extend(["--model", effective_model])
-        if effective_effort:
-            cmd.extend(["--effort", effective_effort])
+        if resolved.model:
+            cmd.extend(["--model", resolved.model])
+        if resolved.effort:
+            cmd.extend(["--effort", resolved.effort])
         if self.config.sandbox:
             cmd.append("--sandbox")
         if self.config.dangerously_skip_permissions:
@@ -532,26 +561,36 @@ class AgyClient:
         *,
         cwd: Path,
         expect_structured: bool,
+        phase: str | None = None,
     ) -> AgyResult:
-        proc = subprocess.run(
-            cmd,
-            cwd=str(cwd),
-            capture_output=True,
-            text=True,
-            check=False,
+        guard = (
+            guard_readonly_worktree(cwd, phase=phase)
+            if phase is not None and phase in READONLY_PHASES
+            else nullcontext()
         )
-        if proc.returncode != 0:
-            raise _build_nonzero_exit_error(
-                proc.returncode,
+        with guard:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise _build_nonzero_exit_error(
+                    proc.returncode,
+                    proc.stdout,
+                    proc.stderr,
+                    binary=self.config.binary,
+                    use_server=self.config.use_server,
+                )
+            return parse_agy_json_output(
                 proc.stdout,
-                proc.stderr,
+                expect_structured=expect_structured,
+                stderr=proc.stderr,
+                binary=self.config.binary,
                 use_server=self.config.use_server,
             )
-        return parse_agy_json_output(
-            proc.stdout,
-            expect_structured=expect_structured,
-            stderr=proc.stderr,
-        )
 
     def run_prompt(
         self,
@@ -560,31 +599,26 @@ class AgyClient:
         cwd: Path,
         json_schema: dict[str, Any] | None = None,
         phase: str | None = None,
-        model_override: str | None = None,
-        effort_override: str | None = None,
-        mode_override: str | None = None,
         dry_run: bool = False,
         max_timeout_retries: int = 0,
     ) -> AgyResult:
         """Run a single fresh `agy -p` turn in `cwd`.
 
-        Optional `phase` applies any configured `agy.phases.<phase>` overrides
-        (which explicit `*_override` arguments take precedence over). Callers
-        running strictly read-only prompts may set `max_timeout_retries` (e.g.
-        `1`) to retry in a fresh session if `agy -p` hits `print_timeout`.
+        Optional `phase` applies configured `agy.phases.<phase>` overrides and
+        automatically wraps each attempt in `guard_readonly_worktree` when
+        `phase` is in `READONLY_PHASES`. Callers running strictly read-only
+        prompts may set `max_timeout_retries` (e.g. `1`) to retry in a fresh
+        session if `agy -p` hits `print_timeout`.
         """
         if isinstance(max_timeout_retries, bool) or max_timeout_retries < 0:
             raise ValueError("`max_timeout_retries` must be a non-negative integer.")
 
         resolved = self.config.for_phase(phase)
-        effective_model = (
-            model_override if model_override is not None else resolved.model
-        )
         phase_meta = "".join(
             part
             for part in (
                 f", phase={phase}" if phase else "",
-                f", model={effective_model}" if effective_model else "",
+                f", model={resolved.model}" if resolved.model else "",
             )
         )
 
@@ -608,10 +642,7 @@ class AgyClient:
         with _temp_schema_file(json_schema) as schema_file:
             cmd = self._build_command(
                 prompt=prompt,
-                phase=phase,
-                model_override=model_override,
-                effort_override=effort_override,
-                mode_override=mode_override,
+                resolved=resolved,
                 schema_file=schema_file,
             )
             attempt = 1
@@ -633,6 +664,7 @@ class AgyClient:
                         cmd,
                         cwd=cwd,
                         expect_structured=json_schema is not None,
+                        phase=phase,
                     )
                 except AgyRunError as exc:
                     if exc.is_timeout and attempt < total_attempts:

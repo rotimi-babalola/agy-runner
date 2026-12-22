@@ -12,11 +12,22 @@ import sys
 from pathlib import Path
 
 from .agy import AgyClient
-from .config import DEFAULT_CONFIG_PATH, DEFAULT_DATA_DIR, RunnerConfig, load_config
+from .config import (
+    DEFAULT_CONFIG_PATH,
+    RepoConfig,
+    RunnerConfig,
+    load_config,
+)
 from .github import GitHubClient
 from .logging_utils import setup_logging
 from .pipeline import run_issue_pipeline
-from .pr_chat import handle_pr_comment, matches_chat_trigger, run_pr_review_only
+from .pr_chat import (
+    handle_pr_comment,
+    matches_chat_trigger,
+    run_pr_boost_only,
+    run_pr_learn,
+    run_pr_review_only,
+)
 from .stack import BOT_MARKER
 from .state import StateStore
 from .watcher import poll_once, watch_forever
@@ -40,8 +51,57 @@ LABEL_SPECS = (
     ("needs_human_label", "D93F0B", "agy-runner paused and needs your input"),
     ("plan_review_label", "C5DEF5", "agy-runner paused after spec/tickets awaiting human plan review"),
     ("plan_approved_label", "006B75", "Approve spec/tickets so agy-runner resumes building stacked PRs"),
+    ("boost_label", "B60205", "Run multi-round adversarial boost bug hunting on every PR in this issue"),
     ("pr_label", "5319E7", "PR created by agy-runner (watched for /agy comments)"),
 )
+
+
+def _default_repo_entry(
+    *,
+    repo: str,
+    local_path: str,
+    default_branch: str = "main",
+    trigger_label: str = "ai-build",
+    pr_chat_trigger: str = "/agy",
+) -> dict[str, object]:
+    """Build a starter repository config entry shared by `init` and `add-repo`."""
+    return {
+        "repo": repo,
+        "local_path": local_path,
+        "default_branch": default_branch,
+        "trigger_label": trigger_label,
+        "in_progress_label": "ai-in-progress",
+        "done_label": "ai-ready-for-review",
+        "needs_human_label": "ai-needs-human",
+        "pr_label": "ai-pr",
+        "pr_chat_trigger": pr_chat_trigger,
+        "require_plan_approval": False,
+        "plan_review_label": "ai-plan-review",
+        "plan_approved_label": "ai-plan-approved",
+        "audit_stack": False,
+        "boost_label": "ai-boost",
+        "browser_verify": {
+            "enabled": False,
+            "url": None,
+            "dev_command": None,
+            "checks": ["console", "network", "layout"],
+        },
+    }
+
+
+def _load_repo_runtime(
+    args: argparse.Namespace,
+) -> tuple[RunnerConfig, RepoConfig, GitHubClient, AgyClient, StateStore]:
+    """Load config, resolve `--repo`, and initialize runner clients/state store."""
+    cfg = load_config(Path(args.config).expanduser())
+    repo_cfg = cfg.get_repo(args.repo)
+    return (
+        cfg,
+        repo_cfg,
+        GitHubClient(),
+        AgyClient(cfg.agy),
+        StateStore(cfg.data_dir / "state.json"),
+    )
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
@@ -54,21 +114,10 @@ def _cmd_init(args: argparse.Namespace) -> int:
     template = {
         "allowed_authors": [args.github_user or "YOUR_GITHUB_USERNAME"],
         "repos": [
-            {
-                "repo": args.repo or "owner/repo-name",
-                "local_path": args.local_path or "~/code/repo-name",
-                "default_branch": "main",
-                "trigger_label": "ai-build",
-                "in_progress_label": "ai-in-progress",
-                "done_label": "ai-ready-for-review",
-                "needs_human_label": "ai-needs-human",
-                "pr_label": "ai-pr",
-                "pr_chat_trigger": "/agy",
-                "require_plan_approval": False,
-                "plan_review_label": "ai-plan-review",
-                "plan_approved_label": "ai-plan-approved",
-                "audit_stack": False,
-            }
+            _default_repo_entry(
+                repo=args.repo or "owner/repo-name",
+                local_path=args.local_path or "~/code/repo-name",
+            )
         ],
         "agy": {
             "binary": shutil.which("agy") or "agy",
@@ -84,6 +133,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "poll_interval_seconds": 60,
         "max_concurrent_issues": 1,
         "max_review_rounds": 3,
+        "boost_rounds": 2,
         "min_passing_severity_score": 4,
         "notify_macos": True,
         "cleanup_worktrees": False,
@@ -116,17 +166,13 @@ def _cmd_add_repo(args: argparse.Namespace) -> int:
         return 1
 
     repos.append(
-        {
-            "repo": repo_slug,
-            "local_path": args.local_path,
-            "default_branch": args.default_branch,
-            "trigger_label": args.trigger_label,
-            "in_progress_label": "ai-in-progress",
-            "done_label": "ai-ready-for-review",
-            "needs_human_label": "ai-needs-human",
-            "pr_label": "ai-pr",
-            "pr_chat_trigger": args.pr_chat_trigger,
-        }
+        _default_repo_entry(
+            repo=repo_slug,
+            local_path=args.local_path,
+            default_branch=args.default_branch,
+            trigger_label=args.trigger_label,
+            pr_chat_trigger=args.pr_chat_trigger,
+        )
     )
     config_path.write_text(json.dumps(raw, indent=2) + "\n", encoding="utf-8")
     print(f"Added '{repo_slug}' ({args.local_path}) to {config_path}.")
@@ -169,27 +215,36 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 else:
                     print(f"  [MISSING] Not a git repo: {repo_cfg.local_path}")
                     ok = False
-            if cfg.agy.use_server:
-                srv = subprocess.run(
-                    [cfg.agy.binary, "server", "status"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                if srv.returncode == 0:
-                    print("  [OK] agy shared server is running (--server enabled)")
-                else:
-                    print(
-                        "  [WARN] agy.use_server is true, but no shared server is running "
-                        "— start with `agy server start` (or `agy remote-control start`)"
-                    )
-                    ok = False
         except Exception as exc:
             print(f"  [ERROR] Config invalid: {exc}")
             ok = False
     else:
         print(f"  [WARN] No config at {config_path} — run `./agy-runner init`")
         ok = False
+
+    if cfg and cfg.agy.use_server:
+        try:
+            srv = subprocess.run(
+                [cfg.agy.binary, "server", "status"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            if srv.returncode == 0:
+                print("  [OK] agy shared server is running (--server enabled)")
+            else:
+                print(
+                    "  [WARN] agy.use_server is true, but no shared server is running "
+                    "— start with `agy server start` (or `agy remote-control start`)"
+                )
+                ok = False
+        except FileNotFoundError:
+            print(f"  [MISSING] agy binary '{cfg.agy.binary}' not found for server status check")
+            ok = False
+        except subprocess.TimeoutExpired:
+            print("  [WARN] `agy server status` timed out after 10s")
+            ok = False
 
     skills_dir = cfg.agy.skills_dir if cfg else (Path.home() / ".agents" / "skills")
     print(f"\nChecking skills in {skills_dir}:")
@@ -200,6 +255,21 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         else:
             print(f"  [MISSING] {skill} ({skill_md})")
             ok = False
+
+    if cfg and any(r.browser_verify.enabled for r in cfg.repos):
+        bv_skill = skills_dir / "browser-testing-with-devtools" / "SKILL.md"
+        if bv_skill.exists():
+            print("  [OK] browser-testing-with-devtools (browser_verify enabled)")
+        else:
+            print(
+                f"  [WARN] browser_verify is enabled, but optional skill "
+                f"`browser-testing-with-devtools` was not found at {bv_skill}"
+            )
+        if cfg.agy.sandbox:
+            print(
+                "  [WARN] browser_verify is enabled while `agy.sandbox` is true "
+                "(sandboxed turns cannot reach localhost dev servers unless allowed)"
+            )
 
     print("\nDoctor result:", "ALL CHECKS PASSED" if ok else "ACTION NEEDED")
     return 0 if ok else 1
@@ -218,11 +288,7 @@ def _cmd_setup_labels(args: argparse.Namespace) -> int:
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
-    cfg = load_config(Path(args.config).expanduser())
-    repo_cfg = cfg.get_repo(args.repo)
-    gh = GitHubClient()
-    agy = AgyClient(cfg.agy)
-    store = StateStore(cfg.data_dir / "state.json")
+    cfg, repo_cfg, gh, agy, store = _load_repo_runtime(args)
 
     state = run_issue_pipeline(
         config=cfg,
@@ -243,11 +309,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 
 def _cmd_review(args: argparse.Namespace) -> int:
-    cfg = load_config(Path(args.config).expanduser())
-    repo_cfg = cfg.get_repo(args.repo)
-    gh = GitHubClient()
-    agy = AgyClient(cfg.agy)
-    store = StateStore(cfg.data_dir / "state.json")
+    cfg, repo_cfg, gh, agy, store = _load_repo_runtime(args)
 
     passed, score = run_pr_review_only(
         config=cfg,
@@ -261,12 +323,52 @@ def _cmd_review(args: argparse.Namespace) -> int:
     return 0 if passed else 2
 
 
+def _cmd_boost(args: argparse.Namespace) -> int:
+    cfg, repo_cfg, gh, agy, store = _load_repo_runtime(args)
+
+    passed, pushed_fixes, rounds_run = run_pr_boost_only(
+        config=cfg,
+        repo_cfg=repo_cfg,
+        pr_number=args.pr,
+        gh=gh,
+        agy=agy,
+        state_store=store,
+    )
+    print(
+        f"PR #{args.pr} boost finished in {rounds_run} round(s): "
+        f"passed={passed}, pushed_fixes={pushed_fixes}"
+    )
+    return 0 if passed else 2
+
+
+def _cmd_learn(args: argparse.Namespace) -> int:
+    cfg, repo_cfg, gh, agy, store = _load_repo_runtime(args)
+
+    write_path = Path(args.write) if args.write else None
+    result = run_pr_learn(
+        config=cfg,
+        repo_cfg=repo_cfg,
+        pr_number=args.pr,
+        gh=gh,
+        agy=agy,
+        state_store=store,
+        write_path=write_path,
+    )
+    print(f"Summary: {result.summary}")
+    if result.has_learnings and result.rules_markdown:
+        print("\nDistilled rules:\n")
+        print(result.rules_markdown)
+        if result.suggested_targets:
+            print("\nSuggested targets:", ", ".join(result.suggested_targets))
+        if result.written_to is not None:
+            print(f"\nAppended learnings to: {result.written_to}")
+    else:
+        print("No reusable learnings extracted from this PR.")
+    return 0
+
+
 def _cmd_chat(args: argparse.Namespace) -> int:
-    cfg = load_config(Path(args.config).expanduser())
-    repo_cfg = cfg.get_repo(args.repo)
-    gh = GitHubClient()
-    agy = AgyClient(cfg.agy)
-    store = StateStore(cfg.data_dir / "state.json")
+    cfg, repo_cfg, gh, agy, store = _load_repo_runtime(args)
 
     pr = gh.get_pr(repo_cfg.repo, args.pr)
     comments = gh.list_pr_comments(repo_cfg.repo, pr.number)
@@ -431,6 +533,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_rev.add_argument("--repo", required=True, help="Repo slug (owner/name)")
     p_rev.add_argument("--pr", required=True, type=int, help="Pull request number")
     p_rev.set_defaults(func=_cmd_review)
+
+    p_boost = sub.add_parser("boost", parents=[common], help="Run multi-round adversarial bug hunting on an existing PR")
+    p_boost.add_argument("--repo", required=True, help="Repo slug (owner/name)")
+    p_boost.add_argument("--pr", required=True, type=int, help="Pull request number")
+    p_boost.set_defaults(func=_cmd_boost)
+
+    p_learn = sub.add_parser("learn", parents=[common], help="Distill reusable repo rules/skills from a PR's reviews and /agy feedback")
+    p_learn.add_argument("--repo", required=True, help="Repo slug (owner/name)")
+    p_learn.add_argument("--pr", required=True, type=int, help="Pull request number")
+    p_learn.add_argument("--write", help="Optional markdown file (e.g. AGENTS.md) to append distilled rules to")
+    p_learn.set_defaults(func=_cmd_learn)
 
     p_chat = sub.add_parser("chat", parents=[common], help="Check and answer /agy comments on one PR")
     p_chat.add_argument("--repo", required=True, help="Repo slug (owner/name)")

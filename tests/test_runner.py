@@ -246,9 +246,10 @@ class TestPipelineFlow(unittest.TestCase):
         )
         return cfg, repo_cfg
 
+    @patch("agy_runner.pr_gates.push_branch")
     @patch("agy_runner.pipeline.push_branch")
     @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
-    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pr_gates.has_uncommitted_changes", return_value=False)
     @patch("agy_runner.pipeline.checkout_branch")
     @patch("agy_runner.pipeline.ensure_worktree")
     def test_stacked_pr_review_fix_loop_passes_on_round_2(
@@ -258,6 +259,7 @@ class TestPipelineFlow(unittest.TestCase):
         _mock_uncommitted: MagicMock,
         _mock_ahead: MagicMock,
         _mock_push: MagicMock,
+        _mock_gate_push: MagicMock,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
@@ -394,9 +396,10 @@ class TestPipelineFlow(unittest.TestCase):
         self.assertFalse(matches_chat_trigger("See https://example.com/agy/docs", "/agy"))
         self.assertFalse(matches_chat_trigger("Edited foo/agy.py", "/agy"))
 
+    @patch("agy_runner.pr_gates.push_branch")
     @patch("agy_runner.pipeline.push_branch")
     @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
-    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pr_gates.has_uncommitted_changes", return_value=False)
     @patch("agy_runner.pipeline.checkout_existing_remote_branch")
     @patch("agy_runner.pipeline.checkout_branch")
     @patch("agy_runner.pipeline.ensure_worktree")
@@ -408,6 +411,7 @@ class TestPipelineFlow(unittest.TestCase):
         _mock_uncommitted: MagicMock,
         _mock_ahead: MagicMock,
         _mock_push: MagicMock,
+        _mock_gate_push: MagicMock,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)

@@ -18,7 +18,8 @@ from agy_runner.agy import (
 )
 from agy_runner.config import AgyConfig, RepoConfig, RunnerConfig
 from agy_runner.github import GitHubIssue, GitHubPR
-from agy_runner.pipeline import review_and_fix_pr, run_issue_pipeline
+from agy_runner.pipeline import run_issue_pipeline
+from agy_runner.pr_gates import review_and_fix_pr
 from agy_runner.prompts import FULL_REVIEW_SCHEMA
 from agy_runner.state import IssueRunState, StackEntry, StateStore
 from agy_runner.watcher import poll_once
@@ -404,8 +405,8 @@ class TestAgyTimeoutDiagnosticsAndRetries(unittest.TestCase):
 
 
 class TestReviewTimeoutRetryWiring(unittest.TestCase):
-    @patch("agy_runner.pipeline.push_branch")
-    @patch("agy_runner.pipeline.ensure_committed")
+    @patch("agy_runner.pr_gates.push_branch")
+    @patch("agy_runner.pr_gates.ensure_committed")
     def test_review_and_fix_pr_enables_timeout_retry_only_for_readonly_review(
         self, _mock_commit: MagicMock, _mock_push: MagicMock
     ) -> None:

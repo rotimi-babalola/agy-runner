@@ -8,11 +8,12 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from typing import Any, TypeVar
 
 from .agy import AgyClient
 from .config import RepoConfig, RunnerConfig
-from .github import GitHubClient, GitHubComment, GitHubError, GitHubPR
+from .github import GitHubClient, GitHubComment, GitHubError, GitHubIssue, GitHubPR
 from .pipeline import run_issue_pipeline
 from .pr_chat import handle_pr_comment, matches_chat_trigger
 from .stack import BOT_MARKER, reconcile_merged_stacks
@@ -153,8 +154,8 @@ class ParallelWatcher:
             busy_issues = self._busy_parent_issues(repo_cfg.repo)
             self._reconciles.try_submit(
                 repo_cfg.repo.lower(),
-                lambda rc=repo_cfg, open_prs=open_pr_numbers, skip=busy_issues: self._run_reconcile_worker(
-                    rc, open_prs, skip
+                partial(
+                    self._run_reconcile_worker, repo_cfg, open_pr_numbers, busy_issues
                 ),
             )
 
@@ -230,7 +231,7 @@ class ParallelWatcher:
 
             comments = self._poll_github(
                 f"comment poll for {repo_cfg.repo} PR #{pr.number}",
-                lambda num=pr.number: self.gh.list_pr_comments(repo_cfg.repo, num),
+                partial(self.gh.list_pr_comments, repo_cfg.repo, pr.number),
             )
             if comments is None:
                 continue
@@ -250,9 +251,7 @@ class ParallelWatcher:
         for chat_key, (busy_meta, pr_batches) in grouped.items():
             self._chats.try_submit(
                 chat_key,
-                lambda rc=repo_cfg, batches=pr_batches: self._run_chat_worker(
-                    rc, batches
-                ),
+                partial(self._run_chat_worker, repo_cfg, pr_batches),
                 meta=busy_meta,
             )
         return {pr.number for pr in prs}
@@ -302,12 +301,15 @@ class ParallelWatcher:
                         pr.number,
                     )
 
-    def _dispatch_next_issue(self, repo_cfg: RepoConfig) -> None:
+    def _collect_issue_candidates(
+        self, repo_cfg: RepoConfig
+    ) -> list[tuple[GitHubIssue, bool]]:
+        """Collect `(issue, via_plan_approval)` candidates, prioritizing approved plans."""
         trigger_issues = self._poll_github(
             f"issue poll for {repo_cfg.repo}",
             lambda: self.gh.list_labeled_issues(repo_cfg.repo, repo_cfg.trigger_label),
         )
-        approved_issues: list[Any] = []
+        approved_issues: list[GitHubIssue] = []
         if repo_cfg.require_plan_approval:
             fetched_approved = self._poll_github(
                 f"plan-approved issue poll for {repo_cfg.repo}",
@@ -319,9 +321,9 @@ class ParallelWatcher:
                 approved_issues = fetched_approved
 
         if trigger_issues is None and not approved_issues:
-            return
+            return []
 
-        candidates: list[tuple[Any, bool]] = []
+        candidates: list[tuple[GitHubIssue, bool]] = []
         seen_numbers: set[int] = set()
         for issue in approved_issues:
             seen_numbers.add(issue.number)
@@ -330,6 +332,12 @@ class ParallelWatcher:
             if issue.number not in seen_numbers:
                 seen_numbers.add(issue.number)
                 candidates.append((issue, False))
+        return candidates
+
+    def _dispatch_next_issue(self, repo_cfg: RepoConfig) -> None:
+        candidates = self._collect_issue_candidates(repo_cfg)
+        if not candidates:
+            return
 
         repo_key = repo_cfg.repo.lower()
         for issue, via_plan_approval in candidates:
@@ -354,12 +362,32 @@ class ParallelWatcher:
                 )
                 continue
 
-            resume = via_plan_approval or bool(existing and existing.can_auto_resume)
+            if via_plan_approval:
+                has_pending_plan = (
+                    existing is not None
+                    and (
+                        existing.status == "awaiting_plan_approval"
+                        or bool(existing.tickets)
+                    )
+                    and existing.status not in {"completed", "closed"}
+                ) or (
+                    existing is None and repo_cfg.plan_review_label in issue.labels
+                )
+                if not has_pending_plan:
+                    LOG.warning(
+                        "Ignoring `%s` on %s#%s because it has no pending plan awaiting approval.",
+                        repo_cfg.plan_approved_label,
+                        repo_cfg.repo,
+                        issue.number,
+                    )
+                    continue
+                resume = True
+            else:
+                resume = bool(existing and existing.can_auto_resume)
+
             active_slots = self._issues.try_submit(
                 repo_key,
-                lambda rc=repo_cfg, num=issue.number, res=resume: self._run_issue_worker(
-                    rc, num, resume=res
-                ),
+                partial(self._run_issue_worker, repo_cfg, issue.number, resume=resume),
                 meta=(repo_key, issue.number),
             )
             if active_slots is None:

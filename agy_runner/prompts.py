@@ -6,6 +6,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .config import BrowserVerifyConfig
 from .github import GitHubComment, GitHubIssue, GitHubPR
 
 TO_SPEC_SCHEMA: dict[str, Any] = {
@@ -96,6 +97,31 @@ STACK_AUDIT_SCHEMA: dict[str, Any] = {
     "required": ["passed", "overall_score", "audit_markdown"],
 }
 
+BOOST_ATTACK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "broken": {"type": "boolean"},
+        "severity": {"type": "integer", "minimum": 1, "maximum": 5},
+        "repro_summary": {"type": "string"},
+        "attack_markdown": {"type": "string"},
+    },
+    "required": ["broken", "severity", "repro_summary", "attack_markdown"],
+}
+
+LEARN_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "has_learnings": {"type": "boolean"},
+        "summary": {"type": "string"},
+        "rules_markdown": {"type": "string"},
+        "suggested_targets": {
+            "type": "array",
+            "items": {"type": "string"},
+        },
+    },
+    "required": ["has_learnings", "summary", "rules_markdown"],
+}
+
 
 def _skill_path(skills_dir: Path, name: str) -> str:
     return str(skills_dir / name / "SKILL.md")
@@ -103,6 +129,49 @@ def _skill_path(skills_dir: Path, name: str) -> str:
 
 def _tmp_repo_slug(repo: str) -> str:
     return re.sub(r"[^a-zA-Z0-9._-]+", "-", repo).strip("-") or "repo"
+
+
+def fenced_code_block(text: str, *, info: str = "") -> str:
+    """Wrap `text` in a backtick fence longer than any backtick run inside `text`."""
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}{info}\n{text}\n{fence}"
+
+
+def _format_browser_verify_section(
+    skills_dir: Path,
+    browser_verify: BrowserVerifyConfig | None,
+    *,
+    readonly: bool,
+) -> str:
+    if browser_verify is None or not browser_verify.enabled:
+        return ""
+    checks = ", ".join(browser_verify.checks)
+    lines = [
+        "",
+        "Browser verification (Chrome DevTools / `/browser` — ENABLED for this repo):",
+        f"- If present, read `{_skill_path(skills_dir, 'browser-testing-with-devtools')}`.",
+        f"- Required checks: {checks}.",
+    ]
+    if not readonly and browser_verify.dev_command:
+        lines.append(
+            f"- Local dev server command (if not already running): `{browser_verify.dev_command}`"
+        )
+    if browser_verify.url:
+        lines.append(f"- Target URL to verify: `{browser_verify.url}`")
+    if readonly:
+        lines.append(
+            "- Inspect the rendered UI against an already-running dev server (do NOT start "
+            "processes that write cache/build files into the git worktree or modify repository files); "
+            "report any console errors, failed network requests, or layout/accessibility regressions "
+            "as `[S1]`–`[S3]` findings in `review_markdown`."
+        )
+    else:
+        lines.append(
+            "- After unit tests pass, verify the affected UI flows in a real browser "
+            "(zero unexpected console/network errors and clean layout) before committing."
+        )
+    return "\n".join(lines)
 
 
 def build_to_spec_prompt(
@@ -186,7 +255,11 @@ def build_implement_prompt(
     base_branch: str,
     step_index: int,
     total_steps: int,
+    browser_verify: BrowserVerifyConfig | None = None,
 ) -> str:
+    browser_section = _format_browser_verify_section(
+        skills_dir, browser_verify, readonly=False
+    )
     return f"""You are running in unattended local automation mode on repository `{repo}`.
 
 First, read and follow the skill instructions at:
@@ -205,7 +278,7 @@ Execution rules (CRITICAL):
 1. Stay strictly scoped to sub-ticket #{sub_issue_number}. Do not implement future sub-tickets early.
 2. Follow TDD at the agreed testing seams. Run typechecking, lint (if configured), and the full relevant test suite until green.
 3. Commit all your changes cleanly to the current branch `{branch_name}` (do NOT push or open a PR—the runner handles pushing, PR creation, and the fresh-window full code review).
-4. Do NOT modify unrelated files or leave untracked scratch files behind."""
+4. Do NOT modify unrelated files or leave untracked scratch files behind.{browser_section}"""
 
 
 def build_full_review_prompt(
@@ -217,7 +290,11 @@ def build_full_review_prompt(
     parent_issue_number: int,
     base_ref: str,
     review_round: int,
+    browser_verify: BrowserVerifyConfig | None = None,
 ) -> str:
+    browser_section = _format_browser_verify_section(
+        skills_dir, browser_verify, readonly=True
+    )
     return f"""You are an independent code reviewer starting in a **completely fresh session** with zero prior implementation context.
 
 Read and strictly follow ALL THREE skill files (do NOT skip any dependency):
@@ -235,7 +312,7 @@ Rules (CRITICAL):
 1. Do NOT edit any files or make commits. You are strictly reviewing.
 2. Fetch sub-ticket #{sub_issue_number} (`gh issue view {sub_issue_number} --repo {repo}`) so you verify the change matches its acceptance criteria as well as code quality.
 3. Run both `code-review-and-quality` and `thermo-nuclear-code-quality-review`, merge findings verbatim per `full-code-review`, tag every finding `[S1]`–`[S5]`, and compute the overall `1–5` severity score (`1` = Critical, `5` = Minimal).
-4. Put the complete merged markdown report in `review_markdown`, put the integer `1..5` score in `overall_score`, and summarize all `[S1]`/`[S2]`/`[S3]` items to fix in `blocking_summary` (or "None" if score is 4 or 5)."""
+4. Put the complete merged markdown report in `review_markdown`, put the integer `1..5` score in `overall_score`, and summarize all `[S1]`/`[S2]`/`[S3]` items to fix in `blocking_summary` (or "None" if score is 4 or 5).{browser_section}"""
 
 
 def build_fix_review_prompt(
@@ -313,6 +390,7 @@ def build_stack_audit_prompt(
     top_branch: str,
     stack_summary: str,
 ) -> str:
+    spec_block = fenced_code_block(parent_issue.body, info="markdown")
     return f"""You are an independent **Success Auditor** starting in a completely fresh session with zero prior implementation context.
 
 Task:
@@ -325,9 +403,7 @@ Context:
 - Stacked PRs included:
 {stack_summary}
 - Parent specification:
-```markdown
-{parent_issue.body}
-```
+{spec_block}
 
 Audit checklist (CRITICAL):
 1. Do NOT edit any files or make commits. You are strictly auditing.
@@ -335,3 +411,95 @@ Audit checklist (CRITICAL):
 3. Verify cross-PR integration seams, shared types/interfaces, docs, and tests cohere cleanly on the combined stack without regressions.
 4. Score the overall combined stack `1–5` (`1` = critical spec gaps or broken integration, `4–5` = ready to merge). Set `passed: true` only when all critical parent requirements are met and no blocking integration risks remain.
 5. Return JSON matching the required schema with `missing_requirements`, `integration_risks`, and a concise, evidence-backed `audit_markdown`."""
+
+
+def build_boost_attack_prompt(
+    *,
+    repo: str,
+    pr: GitHubPR,
+    base_ref: str,
+    boost_round: int,
+    prior_findings: str | None = None,
+    focus_hint: str | None = None,
+) -> str:
+    prior_block = (
+        "\nPrevious boost round findings that were just patched "
+        "(actively try to break this fix or expose edge cases it missed):\n"
+        f"{fenced_code_block(prior_findings, info='markdown')}\n"
+        if prior_findings
+        else ""
+    )
+    focus_block = (
+        f"\nOwner focus hint: {focus_hint.strip()}\n"
+        if focus_hint and focus_hint.strip()
+        else ""
+    )
+    return f"""You are an adversarial **Bug Hunter** running in a completely fresh read-only session (Boost Round {boost_round}).
+
+Task:
+Actively try to **break** PR #{pr.number} (`{repo}`) by hunting for subtle, high-impact bugs that standard reviews miss.
+
+Target:
+- PR: #{pr.number} — {pr.title} ({pr.url})
+- Diff range: `git diff {base_ref}...HEAD` (inspect surrounding callers, locks, persistence, and error paths too)
+{focus_block}{prior_block}
+Adversarial hunt focus (CRITICAL):
+1. Do NOT edit any files or make commits. You are strictly hunting and proving bugs.
+2. Focus on real, concrete failure modes: race conditions, deadlocks, lock-ordering bugs, TOCTOU / stale state, partial-failure corruption, auth/permission bypasses, crash recovery bugs, and unhandled edge inputs.
+3. Ignore style nits or hypothetical issues without a concrete failure path.
+4. Set `broken: true` ONLY if you found a concrete, reproducible bug (`severity` `1` = Critical .. `3` = Moderate). If the diff withstands adversarial scrutiny, set `broken: false`, `severity: 5` (or `4`), and summarize what you stress-tested in `attack_markdown`.
+5. Return JSON matching the required schema."""
+
+
+def build_boost_fix_prompt(
+    *,
+    repo: str,
+    pr: GitHubPR,
+    boost_round: int,
+    repro_summary: str,
+    attack_markdown: str,
+) -> str:
+    attack_block = fenced_code_block(attack_markdown, info="markdown")
+    return f"""You are running in unattended local automation mode to patch adversarial bug-hunt findings on PR #{pr.number} (`{repo}`, Boost Round {boost_round}).
+
+Branch: `{pr.head_ref}` (targeting `{pr.base_ref}`)
+Summary to fix: {repro_summary}
+
+Adversarial report:
+{attack_block}
+
+Instructions (CRITICAL):
+1. Fix every concrete bug above at the root cause—no superficial guards or silent swallowing of errors.
+2. Add focused regression test(s) reproducing the failure mode(s) so a follow-up adversarial round cannot break the fix.
+3. Run typecheck, lint (if configured), and the full relevant test suite until green.
+4. Commit all fixes to `{pr.head_ref}` cleanly (do NOT push—the runner will push and run the next adversarial verification round)."""
+
+
+def build_learn_prompt(
+    *,
+    repo: str,
+    pr: GitHubPR,
+    base_ref: str,
+    comments_markdown: str,
+    diff_command: str | None = None,
+) -> str:
+    diff_hint = diff_command or f"git diff {base_ref}...HEAD"
+    comments_block = fenced_code_block(comments_markdown, info="markdown")
+    return f"""You are running in read-only **Session Learning** mode (`/learn`) for PR #{pr.number} on `{repo}`.
+
+Task:
+Inspect the PR diff (`{diff_hint}`) together with the review-round findings and human `/agy` feedback below, and distill **reusable, high-signal engineering rules or skill updates** so future automated runs avoid repeating the same mistakes.
+
+PR details:
+- PR: #{pr.number} — {pr.title} ({pr.url})
+- Branch: `{pr.head_ref}` targeting `{pr.base_ref}`
+
+PR Review & Human Feedback History:
+{comments_block}
+
+Rules (CRITICAL):
+1. Do NOT edit any files or make commits.
+2. Extract ONLY generalizable, durable lessons (repo conventions, recurring testing pitfalls, invariants, permission/CLI traps, architecture constraints). Skip one-off typo fixes or ticket-specific details.
+3. If there are no durable lessons worth saving, set `has_learnings: false`.
+4. Otherwise set `has_learnings: true`, write crisp bullet-point rules in `rules_markdown` (ready to paste into `AGENTS.md`, `.gemini/rules/`, or a `SKILL.md`), and list recommended target file paths in `suggested_targets`.
+5. Return JSON matching the required schema."""

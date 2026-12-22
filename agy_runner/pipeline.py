@@ -4,36 +4,30 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .agy import AgyClient, format_conversation_footer
+from .agy import AgyClient
 from .config import RepoConfig, RunnerConfig
 from .git_ops import (
     checkout_branch,
     checkout_existing_remote_branch,
     ensure_worktree,
-    guard_readonly_worktree,
     has_commits_ahead,
-    has_uncommitted_changes,
     push_branch,
     remove_worktree,
-    run_git,
     slugify,
 )
 from .github import GitHubClient, GitHubError, GitHubIssue, GitHubPR, GitHubRefState
+from .pr_gates import ensure_committed, review_and_fix_pr, run_boost_loop, run_stack_audit
 from .prompts import (
-    FULL_REVIEW_SCHEMA,
-    STACK_AUDIT_SCHEMA,
     TO_SPEC_SCHEMA,
     TO_TICKETS_SCHEMA,
-    build_fix_review_prompt,
-    build_full_review_prompt,
     build_implement_prompt,
-    build_stack_audit_prompt,
     build_to_spec_prompt,
     build_to_tickets_prompt,
+    fenced_code_block,
 )
 from .stack import (
     BOT_MARKER,
@@ -83,13 +77,6 @@ def parse_tickets_from_issue_comments(
     return []
 
 
-def ensure_committed(worktree_dir: Path, fallback_message: str) -> None:
-    """Commit any leftover working tree edits if the agent forgot the final commit."""
-    if has_uncommitted_changes(worktree_dir):
-        run_git(["add", "-A"], cwd=worktree_dir)
-        run_git(["commit", "-m", fallback_message], cwd=worktree_dir)
-
-
 def _record_score(
     stack_entry: StackEntry,
     score: int,
@@ -98,96 +85,6 @@ def _record_score(
 ) -> None:
     stack_entry.last_score = score
     state_store.save_issue(run_state)
-
-
-def review_and_fix_pr(
-    *,
-    config: RunnerConfig,
-    repo_cfg: RepoConfig,
-    pr: GitHubPR,
-    worktree_dir: Path,
-    base_ref: str,
-    sub_issue_number: int | None,
-    parent_issue_number: int | None,
-    gh: GitHubClient,
-    agy: AgyClient,
-    on_score: Any = None,
-) -> tuple[bool, int]:
-    """Run fresh-window `full-code-review` -> fix -> re-review loop on a PR."""
-    passed_review = False
-    last_score = 1
-    for review_round in range(1, config.max_review_rounds + 1):
-        LOG.info(
-            "PR #%s: Fresh-window `full-code-review` round %d/%d",
-            pr.number,
-            review_round,
-            config.max_review_rounds,
-        )
-        with guard_readonly_worktree(worktree_dir, phase="review"):
-            review_res = agy.run_prompt(
-                prompt=build_full_review_prompt(
-                    skills_dir=config.agy.skills_dir,
-                    repo=repo_cfg.repo,
-                    pr=pr,
-                    sub_issue_number=sub_issue_number or pr.number,
-                    parent_issue_number=parent_issue_number or pr.number,
-                    base_ref=base_ref,
-                    review_round=review_round,
-                ),
-                cwd=worktree_dir,
-                json_schema=FULL_REVIEW_SCHEMA,
-                phase="review",
-                max_timeout_retries=1,
-            )
-        review_data = review_res.structured_output or {}
-        last_score = int(review_data.get("overall_score", 1))
-        review_md = str(review_data.get("review_markdown") or review_res.response)
-        if on_score is not None:
-            on_score(last_score)
-
-        gh.comment_on_pr(
-            repo_cfg.repo,
-            pr.number,
-            (
-                f"{BOT_MARKER}\n"
-                f"## Fresh-Window Full Code Review — Round {review_round}/{config.max_review_rounds} "
-                f"(Score: **{last_score}/5**)\n\n"
-                f"{review_md}\n\n"
-                f"{format_conversation_footer(review_res.conversation_id, use_server=config.agy.use_server)}"
-            ),
-        )
-
-        if last_score >= config.min_passing_severity_score:
-            passed_review = True
-            break
-
-        if review_round < config.max_review_rounds:
-            LOG.info(
-                "PR #%s scored %d/5 (< %d/5). Running fresh fixer session...",
-                pr.number,
-                last_score,
-                config.min_passing_severity_score,
-            )
-            agy.run_prompt(
-                prompt=build_fix_review_prompt(
-                    skills_dir=config.agy.skills_dir,
-                    repo=repo_cfg.repo,
-                    pr=pr,
-                    sub_issue_number=sub_issue_number or pr.number,
-                    review_round=review_round,
-                    overall_score=last_score,
-                    review_markdown=review_md,
-                ),
-                cwd=worktree_dir,
-                phase="fix",
-            )
-            ensure_committed(
-                worktree_dir,
-                f"fix: address round {review_round} code review findings for PR #{pr.number}",
-            )
-            push_branch(worktree_dir, pr.head_ref)
-
-    return passed_review, last_score
 
 
 @dataclass
@@ -201,6 +98,16 @@ class _PipelineContext:
     state_store: StateStore
     worktree_dir: Path
     run_state: IssueRunState
+    pending_ready_prs: list[int] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class _HaltInfo:
+    """Details explaining why the pipeline paused cleanly for human intervention."""
+
+    comment_summary: str
+    log_reason: str
+    notification_body: str
 
 
 def _upsert_stack_entry(
@@ -258,15 +165,14 @@ def _resolve_tickets(
         return issue, tickets
 
     LOG.info("Phase 1/3: Running `to-spec` for %s#%s", repo, issue_number)
-    with guard_readonly_worktree(ctx.worktree_dir, phase="spec"):
-        spec_res = ctx.agy.run_prompt(
-            prompt=build_to_spec_prompt(
-                skills_dir=ctx.config.agy.skills_dir, repo=repo, issue=issue
-            ),
-            cwd=ctx.worktree_dir,
-            json_schema=TO_SPEC_SCHEMA,
-            phase="spec",
-        )
+    spec_res = ctx.agy.run_prompt(
+        prompt=build_to_spec_prompt(
+            skills_dir=ctx.config.agy.skills_dir, repo=repo, issue=issue
+        ),
+        cwd=ctx.worktree_dir,
+        json_schema=TO_SPEC_SCHEMA,
+        phase="spec",
+    )
     LOG.info(
         "to-spec finished (conv=%s): %s",
         spec_res.conversation_id,
@@ -276,15 +182,14 @@ def _resolve_tickets(
     specced_issue = ctx.gh.get_issue(repo, issue_number)
 
     LOG.info("Phase 2/3: Running `to-tickets` for %s#%s", repo, issue_number)
-    with guard_readonly_worktree(ctx.worktree_dir, phase="tickets"):
-        tickets_res = ctx.agy.run_prompt(
-            prompt=build_to_tickets_prompt(
-                skills_dir=ctx.config.agy.skills_dir, repo=repo, parent_issue=specced_issue
-            ),
-            cwd=ctx.worktree_dir,
-            json_schema=TO_TICKETS_SCHEMA,
-            phase="tickets",
-        )
+    tickets_res = ctx.agy.run_prompt(
+        prompt=build_to_tickets_prompt(
+            skills_dir=ctx.config.agy.skills_dir, repo=repo, parent_issue=specced_issue
+        ),
+        cwd=ctx.worktree_dir,
+        json_schema=TO_TICKETS_SCHEMA,
+        phase="tickets",
+    )
     tickets_payload = tickets_res.structured_output or {}
     tickets = list(tickets_payload.get("tickets") or [])
     if not tickets:
@@ -297,7 +202,8 @@ def _resolve_tickets(
         _format_ticket_summary_line(i, t) for i, t in enumerate(tickets, start=1)
     )
     next_step_line = (
-        f"Pausing for your plan review before building PRs. Review/edit the spec or sub-tickets, "
+        f"Pausing for your plan review before building PRs. Review or edit the parent spec "
+        f"and sub-ticket bodies on GitHub (to change ticket ordering or split, re-run without `--resume`), "
         f"then add the `{ctx.repo_cfg.plan_approved_label}` label (or run "
         f"`./agy-runner run --repo {repo} --issue {issue_number} --resume`) to start building."
         if ctx.repo_cfg.require_plan_approval
@@ -346,118 +252,6 @@ def _pause_for_plan_approval(
     return ctx.run_state
 
 
-def _run_stack_audit(
-    ctx: _PipelineContext,
-    *,
-    specced_issue: GitHubIssue,
-    top_branch: str,
-) -> tuple[_HaltInfo | None, int | None]:
-    """Run a fresh read-only Success Auditor over the full combined PR stack."""
-    repo = ctx.repo_cfg.repo
-    issue_number = specced_issue.number
-    open_entries = [e for e in ctx.run_state.stack if e.status != "merged"]
-    if not open_entries or top_branch == ctx.repo_cfg.default_branch:
-        return None, None
-
-    LOG.info(
-        "Running post-stack Success Auditor for %s#%s (%s..%s)",
-        repo,
-        issue_number,
-        ctx.repo_cfg.default_branch,
-        top_branch,
-    )
-    checkout_existing_remote_branch(
-        worktree_dir=ctx.worktree_dir, branch_name=top_branch, detach=True
-    )
-    stack_summary = "\n".join(
-        f"- PR #{e.pr_number} (sub-ticket #{e.sub_issue_number}): {e.title} [{e.status}]"
-        for e in ctx.run_state.stack
-    )
-    with guard_readonly_worktree(ctx.worktree_dir, phase="audit"):
-        audit_res = ctx.agy.run_prompt(
-            prompt=build_stack_audit_prompt(
-                repo=repo,
-                parent_issue=specced_issue,
-                default_branch=ctx.repo_cfg.default_branch,
-                top_branch=top_branch,
-                stack_summary=stack_summary,
-            ),
-            cwd=ctx.worktree_dir,
-            json_schema=STACK_AUDIT_SCHEMA,
-            phase="audit",
-            max_timeout_retries=1,
-        )
-
-    audit_data = audit_res.structured_output or {}
-    score = int(audit_data.get("overall_score", 1))
-    passed_flag = bool(audit_data.get("passed", False))
-    passed = passed_flag and score >= ctx.config.min_passing_severity_score
-    missing = [str(item).strip() for item in (audit_data.get("missing_requirements") or []) if str(item).strip()]
-    risks = [str(item).strip() for item in (audit_data.get("integration_risks") or []) if str(item).strip()]
-    audit_md = str(audit_data.get("audit_markdown") or audit_res.response)
-
-    extra_sections: list[str] = []
-    if missing:
-        extra_sections.append(
-            "**Missing parent requirements:**\n" + "\n".join(f"- {m}" for m in missing)
-        )
-    if risks:
-        extra_sections.append(
-            "**Cross-PR integration risks:**\n" + "\n".join(f"- {r}" for r in risks)
-        )
-    extra_block = ("\n\n" + "\n\n".join(extra_sections)) if extra_sections else ""
-    verdict_label = "PASSED" if passed else "NEEDS ATTENTION"
-    ctx.gh.comment_on_issue(
-        repo,
-        issue_number,
-        (
-            f"{BOT_MARKER}\n"
-            f"## Post-Stack Success Audit — **{verdict_label}** (Score: **{score}/5**)\n\n"
-            f"{audit_md}{extra_block}\n\n"
-            f"{format_conversation_footer(audit_res.conversation_id, use_server=ctx.config.agy.use_server)}"
-        ),
-    )
-
-    if passed:
-        LOG.info(
-            "Post-stack Success Audit passed for %s#%s (score=%d/5).",
-            repo,
-            issue_number,
-            score,
-        )
-        return None, score
-
-    LOG.warning(
-        "Post-stack Success Audit flagged gaps for %s#%s (passed=%s, score=%d/5).",
-        repo,
-        issue_number,
-        passed_flag,
-        score,
-    )
-    return (
-        _HaltInfo(
-            comment_summary=(
-                f"Post-stack Success Audit scored **{score}/5** (threshold: "
-                f"{ctx.config.min_passing_severity_score}/5) and flagged spec or "
-                "integration gaps before merge. Check the audit report above and use "
-                f"`{ctx.repo_cfg.pr_chat_trigger} ...` on the relevant PR to fix them."
-            ),
-            log_reason=f"post-stack audit flagged gaps (score={score}/5)",
-            notification_body=f"Stack audit scored {score}/5 and flagged gaps before merge.",
-        ),
-        score,
-    )
-
-
-@dataclass(frozen=True)
-class _HaltInfo:
-    """Details explaining why the pipeline paused cleanly for human intervention."""
-
-    comment_summary: str
-    log_reason: str
-    notification_body: str
-
-
 def _parse_blocker_numbers(raw_blockers: Any) -> list[int]:
     """Extract unique positive issue/PR numbers from a ticket's `blocked_by` field."""
     if not isinstance(raw_blockers, (list, tuple)):
@@ -489,13 +283,6 @@ def _format_ticket_summary_line(idx: int, ticket: dict[str, Any]) -> str:
         else ""
     )
     return f"{idx}. #{ticket['number']} — {ticket['title']}{suffix}"
-
-
-def _fenced_code_block(text: str) -> str:
-    """Wrap `text` in a backtick fence longer than any backtick run inside `text`."""
-    longest = max((len(m.group(0)) for m in re.finditer(r"`+", text)), default=0)
-    fence = "`" * max(3, longest + 1)
-    return f"{fence}\n{text}\n{fence}"
 
 
 def _check_external_blockers_halt(
@@ -589,6 +376,7 @@ def _implement_and_open_draft_pr(
             base_branch=base_branch,
             step_index=idx,
             total_steps=total_tickets,
+            browser_verify=ctx.repo_cfg.browser_verify,
         ),
         cwd=ctx.worktree_dir,
         phase="implement",
@@ -599,6 +387,7 @@ def _implement_and_open_draft_pr(
         raise RuntimeError(
             impl_res.format_diagnostic(
                 f"Implement step produced no commits for sub-ticket #{sub_num}",
+                binary=ctx.config.agy.binary,
                 use_server=ctx.config.agy.use_server,
             )
         )
@@ -617,6 +406,26 @@ def _implement_and_open_draft_pr(
         body=pr_body,
         labels=[ctx.repo_cfg.pr_label],
     )
+
+
+def _halt_pr_for_human(
+    ctx: _PipelineContext,
+    *,
+    issue_number: int,
+    pr: GitHubPR,
+    stack_entry: StackEntry,
+    pr_comment_body: str,
+    halt_info: _HaltInfo,
+    base_branch: str,
+    base_ref: str,
+) -> tuple[_HaltInfo, str, str]:
+    """Mark a PR `needs_human`, post a comment, sync stack tables, and return halt state."""
+    repo = ctx.repo_cfg.repo
+    stack_entry.status = "needs_human"
+    ctx.gh.add_pr_label(repo, pr.number, ctx.repo_cfg.needs_human_label)
+    ctx.gh.comment_on_pr(repo, pr.number, f"{BOT_MARKER}\n{pr_comment_body}")
+    sync_stack_tables(ctx.gh, repo, issue_number, ctx.run_state.stack)
+    return halt_info, base_branch, base_ref
 
 
 def _execute_ticket_step(
@@ -786,30 +595,62 @@ def _execute_ticket_step(
         ),
     )
 
+    if passed_review and ctx.repo_cfg.boost_label in issue.labels:
+        boost_passed, _boost_pushed, boost_rounds_run = run_boost_loop(
+            config=ctx.config,
+            repo_cfg=ctx.repo_cfg,
+            pr=pr,
+            worktree_dir=ctx.worktree_dir,
+            base_ref=base_ref,
+            gh=ctx.gh,
+            agy=ctx.agy,
+        )
+        if not boost_passed:
+            return _halt_pr_for_human(
+                ctx,
+                issue_number=issue_number,
+                pr=pr,
+                stack_entry=stack_entry,
+                pr_comment_body=(
+                    f"@{issue.author} Adversarial boost hunt reached {boost_rounds_run} rounds "
+                    "with an unresolved bug finding. Pausing the stack here so remaining "
+                    "sub-tickets aren't stacked on top of it."
+                ),
+                halt_info=_HaltInfo(
+                    comment_summary=(
+                        "Paused stack — adversarial boost hunt found an unresolved bug "
+                        f"on PR #{pr.number} after {boost_rounds_run} round(s)."
+                    ),
+                    log_reason="adversarial boost found unresolved bug",
+                    notification_body=f"Boost hunt flagged an unresolved bug on PR #{pr.number}.",
+                ),
+                base_branch=base_branch,
+                base_ref=base_ref,
+            )
+
     if passed_review:
         stack_entry.status = "ready"
         if pr.is_draft:
-            ctx.gh.mark_pr_ready(repo, pr.number)
+            if ctx.repo_cfg.audit_stack:
+                ctx.pending_ready_prs.append(pr.number)
+            else:
+                ctx.gh.mark_pr_ready(repo, pr.number)
         sync_stack_tables(ctx.gh, repo, issue_number, ctx.run_state.stack)
         ctx.state_store.save_issue(ctx.run_state)
         return None, branch_name, f"origin/{branch_name}"
 
-    stack_entry.status = "needs_human"
-    ctx.gh.add_pr_label(repo, pr.number, ctx.repo_cfg.needs_human_label)
-    ctx.gh.comment_on_pr(
-        repo,
-        pr.number,
-        (
-            f"{BOT_MARKER}\n"
+    return _halt_pr_for_human(
+        ctx,
+        issue_number=issue_number,
+        pr=pr,
+        stack_entry=stack_entry,
+        pr_comment_body=(
             f"@{issue.author} Review loop reached {ctx.config.max_review_rounds} rounds "
             f"with score **{last_score}/5** (threshold: {ctx.config.min_passing_severity_score}/5).\n"
             "Pausing the stack here so remaining sub-tickets aren't stacked on top of unresolved issues. "
             f"Reply with `{ctx.repo_cfg.pr_chat_trigger} ...` to discuss or request targeted fixes."
         ),
-    )
-    sync_stack_tables(ctx.gh, repo, issue_number, ctx.run_state.stack)
-    return (
-        _HaltInfo(
+        halt_info=_HaltInfo(
             comment_summary=(
                 "Paused stack — one PR still needs your eyes after "
                 f"{ctx.config.max_review_rounds} review rounds."
@@ -817,8 +658,8 @@ def _execute_ticket_step(
             log_reason="awaiting human input",
             notification_body="Review loop hit max rounds. Check PR comments.",
         ),
-        base_branch,
-        base_ref,
+        base_branch=base_branch,
+        base_ref=base_ref,
     )
 
 
@@ -897,6 +738,8 @@ def _finalize_issue_run(
                 exc,
             )
     else:
+        for pr_number in ctx.pending_ready_prs:
+            ctx.gh.mark_pr_ready(repo, pr_number)
         stack_md = render_stack_table(
             parent_issue=issue_number, stack=ctx.run_state.stack
         )
@@ -1048,9 +891,29 @@ def run_issue_pipeline(
                 break
 
         if halt_info is None and repo_cfg.audit_stack:
-            halt_info, _audit_score = _run_stack_audit(
-                ctx, specced_issue=specced_issue, top_branch=base_branch
+            audit_passed, audit_score = run_stack_audit(
+                config=ctx.config,
+                repo_cfg=ctx.repo_cfg,
+                worktree_dir=ctx.worktree_dir,
+                specced_issue=specced_issue,
+                stack=ctx.run_state.stack,
+                top_branch=base_branch,
+                gh=ctx.gh,
+                agy=ctx.agy,
             )
+            if not audit_passed:
+                halt_info = _HaltInfo(
+                    comment_summary=(
+                        f"Post-stack Success Audit scored **{audit_score}/5** (threshold: "
+                        f"{ctx.config.min_passing_severity_score}/5) and flagged spec or "
+                        "integration gaps before merge. Check the audit report above and use "
+                        f"`{ctx.repo_cfg.pr_chat_trigger} ...` on the relevant PR to fix them."
+                    ),
+                    log_reason=f"post-stack audit flagged gaps (score={audit_score}/5)",
+                    notification_body=(
+                        f"Stack audit scored {audit_score}/5 and flagged gaps before merge."
+                    ),
+                )
 
         return _finalize_issue_run(
             ctx,
@@ -1075,7 +938,7 @@ def run_issue_pipeline(
                 (
                     f"{BOT_MARKER}\n"
                     f"@{issue.author} Automation hit an error and stopped safely:\n"
-                    f"{_fenced_code_block(str(exc)[:1500])}"
+                    f"{fenced_code_block(str(exc)[:1500])}"
                 ),
             )
         except Exception:

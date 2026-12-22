@@ -506,7 +506,7 @@ class TestPostMergeCompletion(unittest.TestCase):
 
     @patch("agy_runner.pipeline.push_branch")
     @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
-    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pr_gates.has_uncommitted_changes", return_value=False)
     @patch("agy_runner.pipeline.checkout_branch")
     @patch("agy_runner.pipeline.ensure_worktree")
     def test_resume_skips_merged_prs_without_trusting_stale_deleted_base_ref(
@@ -582,7 +582,7 @@ class TestPostMergeCompletion(unittest.TestCase):
 
     @patch("agy_runner.pipeline.push_branch")
     @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
-    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pr_gates.has_uncommitted_changes", return_value=False)
     @patch("agy_runner.pipeline.checkout_branch")
     @patch("agy_runner.pipeline.ensure_worktree")
     def test_resume_recreates_closed_unmerged_pr_instead_of_treating_it_as_ready(

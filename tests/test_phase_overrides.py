@@ -26,7 +26,7 @@ class TestPhaseConfigAndAgyCommand(unittest.TestCase):
                         "allowed_authors": ["alice"],
                         "repos": [{"repo": "alice/app", "local_path": tmp}],
                         "agy": {
-                            "model": "default-model",
+                            "model": "  default-model  ",
                             "effort": "medium",
                             "mode": "auto",
                             "phases": {
@@ -42,6 +42,8 @@ class TestPhaseConfigAndAgyCommand(unittest.TestCase):
                 encoding="utf-8",
             )
             cfg = load_config(cfg_path)
+            self.assertEqual(cfg.agy.model, "default-model")
+
             review_cfg = cfg.agy.for_phase("review")
             self.assertEqual(review_cfg.model, "reviewer-model")
             self.assertEqual(review_cfg.effort, "xhigh")
@@ -57,33 +59,57 @@ class TestPhaseConfigAndAgyCommand(unittest.TestCase):
             self.assertEqual(impl_cfg.effort, "medium")
             self.assertEqual(impl_cfg.mode, "auto")
 
-    def test_load_config_rejects_unknown_phase_or_invalid_effort_mode(self) -> None:
+    def test_load_config_normalizes_whitespace_model_and_rejects_bad_types(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "blank-model.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "allowed_authors": ["alice"],
+                        "repos": [{"repo": "alice/app", "local_path": tmp}],
+                        "agy": {"model": "   "},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertIsNone(cfg.agy.model)
+
         cases = [
-            {"phases": {"bogus": {"effort": "high"}}},
-            {"phases": {"review": {"effort": "turbo"}}},
-            {"phases": {"review": {"mode": "yolo"}}},
-            {"effort": "extreme"},
-            {"mode": "invalid"},
+            {"agy": {"phases": {"bogus": {"effort": "high"}}}},
+            {"agy": {"phases": {"review": {"effort": "turbo"}}}},
+            {"agy": {"phases": {"review": {"mode": "yolo"}}}},
+            {"agy": {"phases": []}},
+            {"agy": {"phases": False}},
+            {"agy": {"effort": "extreme"}},
+            {"agy": {"mode": "invalid"}},
+            {"boost_rounds": True},
+            {"boost_rounds": None},
+            {"repos_override": [{"repo": "alice/app", "local_path": "TMP", "browser_verify": []}]},
+            {"repos_override": [{"repo": "alice/app", "local_path": "TMP", "browser_verify": False}]},
         ]
         with tempfile.TemporaryDirectory() as tmp:
-            for idx, agy_patch in enumerate(cases):
-                with self.subTest(case=idx, agy_patch=agy_patch):
+            for idx, patch_data in enumerate(cases):
+                with self.subTest(case=idx, patch_data=patch_data):
+                    payload: dict[str, object] = {
+                        "allowed_authors": ["alice"],
+                        "repos": [{"repo": "alice/app", "local_path": tmp}],
+                    }
+                    if "repos_override" in patch_data:
+                        repos = [
+                            {**entry, "local_path": tmp}
+                            for entry in patch_data["repos_override"]  # type: ignore[index]
+                        ]
+                        payload["repos"] = repos
+                    else:
+                        payload.update(patch_data)
                     cfg_path = Path(tmp) / f"bad-{idx}.json"
-                    cfg_path.write_text(
-                        json.dumps(
-                            {
-                                "allowed_authors": ["alice"],
-                                "repos": [{"repo": "alice/app", "local_path": tmp}],
-                                "agy": agy_patch,
-                            }
-                        ),
-                        encoding="utf-8",
-                    )
+                    cfg_path.write_text(json.dumps(payload), encoding="utf-8")
                     with self.assertRaises(ValueError):
                         load_config(cfg_path)
 
     @patch("agy_runner.agy.subprocess.run")
-    def test_agy_client_applies_phase_and_explicit_overrides(
+    def test_agy_client_applies_phase_overrides_and_falls_back(
         self, mock_run: MagicMock
     ) -> None:
         mock_run.return_value = subprocess.CompletedProcess(
@@ -109,23 +135,9 @@ class TestPhaseConfigAndAgyCommand(unittest.TestCase):
             self.assertEqual(review_cmd[review_cmd.index("--effort") + 1], "xhigh")
             self.assertEqual(review_cmd[review_cmd.index("--mode") + 1], "plan")
 
-            # Explicit override takes precedence over phase config
-            client.run_prompt(
-                prompt="Review diff",
-                cwd=Path(tmp),
-                phase="review",
-                model_override="override-model",
-                effort_override="low",
-                mode_override="auto",
-            )
-            override_cmd = mock_run.call_args_list[1].args[0]
-            self.assertEqual(override_cmd[override_cmd.index("--model") + 1], "override-model")
-            self.assertEqual(override_cmd[override_cmd.index("--effort") + 1], "low")
-            self.assertEqual(override_cmd[override_cmd.index("--mode") + 1], "auto")
-
             # Phase without custom config falls back to top-level AgyConfig
             client.run_prompt(prompt="Implement", cwd=Path(tmp), phase="implement")
-            impl_cmd = mock_run.call_args_list[2].args[0]
+            impl_cmd = mock_run.call_args_list[1].args[0]
             self.assertEqual(impl_cmd[impl_cmd.index("--model") + 1], "coder-model")
             self.assertEqual(impl_cmd[impl_cmd.index("--effort") + 1], "high")
             self.assertEqual(impl_cmd[impl_cmd.index("--mode") + 1], "auto")
@@ -176,11 +188,83 @@ class TestReadOnlyWorktreeGuard(unittest.TestCase):
             self.assertEqual(run_git(["rev-parse", "HEAD"], cwd=repo_dir), initial_sha)
             self.assertEqual((repo_dir / "app.py").read_text(encoding="utf-8"), "x = 1\n")
 
+    def test_guard_restores_worktree_even_when_inner_call_raises(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_str:
+            repo_dir = Path(tmp_str)
+            self._init_repo(repo_dir)
+
+            with self.assertRaises(RuntimeError):
+                with guard_readonly_worktree(repo_dir, phase="review"):
+                    (repo_dir / "app.py").write_text("x = 999\n", encoding="utf-8")
+                    (repo_dir / "leak.tmp").write_text("dirty\n", encoding="utf-8")
+                    raise RuntimeError("simulated timeout")
+
+            self.assertEqual((repo_dir / "app.py").read_text(encoding="utf-8"), "x = 1\n")
+            self.assertFalse((repo_dir / "leak.tmp").exists())
+
+    def test_agy_client_guards_each_readonly_attempt_and_restores_before_retry(
+        self,
+    ) -> None:
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory() as tmp_str:
+            repo_dir = Path(tmp_str)
+            self._init_repo(repo_dir)
+            seen_on_attempt_2: list[str] = []
+            agy_calls = 0
+
+            def _side_effect(cmd: list[str], *args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+                nonlocal agy_calls
+                if cmd and cmd[0] == "git":
+                    return real_run(cmd, *args, **kwargs)  # type: ignore[arg-type]
+                agy_calls += 1
+                if agy_calls == 1:
+                    # Attempt 1 mutates a file before timing out
+                    (repo_dir / "app.py").write_text("x = 404\n", encoding="utf-8")
+                    return subprocess.CompletedProcess(
+                        ["agy"],
+                        1,
+                        stdout="",
+                        stderr='AGY_ERROR: {"reason": "print_timeout", "conversation_id": "c-t1"}',
+                    )
+                if agy_calls == 2:
+                    seen_on_attempt_2.append((repo_dir / "app.py").read_text(encoding="utf-8"))
+                    return subprocess.CompletedProcess(
+                        ["agy"],
+                        0,
+                        stdout=json.dumps({"conversation_id": "c-t2", "status": "SUCCESS", "response": "ok"}),
+                        stderr="",
+                    )
+                # Attempt 3: succeeding read-only phase mutates a file -> must raise ReadOnlyViolationError
+                (repo_dir / "app.py").write_text("x = 777\n", encoding="utf-8")
+                return subprocess.CompletedProcess(
+                    ["agy"],
+                    0,
+                    stdout=json.dumps({"conversation_id": "c-dirty", "status": "SUCCESS", "response": "ok"}),
+                    stderr="",
+                )
+
+            client = AgyClient(AgyConfig())
+            with patch("agy_runner.agy.subprocess.run", side_effect=_side_effect):
+                res = client.run_prompt(
+                    prompt="review",
+                    cwd=repo_dir,
+                    phase="review",
+                    max_timeout_retries=1,
+                )
+                self.assertEqual(res.conversation_id, "c-t2")
+                self.assertEqual(seen_on_attempt_2, ["x = 1\n"])
+                self.assertEqual((repo_dir / "app.py").read_text(encoding="utf-8"), "x = 1\n")
+
+                with self.assertRaises(ReadOnlyViolationError):
+                    client.run_prompt(prompt="audit", cwd=repo_dir, phase="audit")
+                self.assertEqual((repo_dir / "app.py").read_text(encoding="utf-8"), "x = 1\n")
+
 
 class TestPipelinePhaseWiring(unittest.TestCase):
+    @patch("agy_runner.pr_gates.push_branch")
     @patch("agy_runner.pipeline.push_branch")
     @patch("agy_runner.pipeline.has_commits_ahead", return_value=True)
-    @patch("agy_runner.pipeline.has_uncommitted_changes", return_value=False)
+    @patch("agy_runner.pr_gates.has_uncommitted_changes", return_value=False)
     @patch("agy_runner.pipeline.checkout_branch")
     @patch("agy_runner.pipeline.ensure_worktree")
     def test_pipeline_passes_expected_phase_names(
@@ -190,6 +274,7 @@ class TestPipelinePhaseWiring(unittest.TestCase):
         _mock_uncommitted: MagicMock,
         _mock_ahead: MagicMock,
         _mock_push: MagicMock,
+        _mock_gate_push: MagicMock,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmp_str:
             tmp = Path(tmp_str)
