@@ -565,7 +565,7 @@ class AgyClient:
     ) -> AgyResult:
         guard = (
             guard_readonly_worktree(cwd, phase=phase)
-            if phase in READONLY_PHASES
+            if phase is not None and phase in READONLY_PHASES
             else nullcontext()
         )
         with guard:

@@ -135,11 +135,13 @@ agy-runner setup-labels
 | **Distill reusable rules from a PR (`/learn`)** | `agy-runner learn --repo owner/repo --pr 15 --write AGENTS.md` |
 | **Answer `/agy` comments on one PR now** | `agy-runner chat --repo owner/repo --pr 15 -v` |
 
-### Running unit tests
+### Running unit tests & CI
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
+
+GitHub Actions (`.github/workflows/ci.yml`) automatically runs lint (`ruff`), type checking (`mypy`), syntax/config/CLI smoke checks, and the full test matrix (Python 3.9–3.13 on Ubuntu + Python 3.12 on macOS) on every PR (including stacked PRs targeting non-`main` branches) and on every push/merge to `main`.
 
 ---
 
