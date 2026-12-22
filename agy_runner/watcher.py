@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
+from functools import partial
 from typing import Any, TypeVar
 
 from .agy import AgyClient
@@ -153,8 +154,8 @@ class ParallelWatcher:
             busy_issues = self._busy_parent_issues(repo_cfg.repo)
             self._reconciles.try_submit(
                 repo_cfg.repo.lower(),
-                lambda rc=repo_cfg, open_prs=open_pr_numbers, skip=busy_issues: self._run_reconcile_worker(
-                    rc, open_prs, skip
+                partial(
+                    self._run_reconcile_worker, repo_cfg, open_pr_numbers, busy_issues
                 ),
             )
 
@@ -230,7 +231,7 @@ class ParallelWatcher:
 
             comments = self._poll_github(
                 f"comment poll for {repo_cfg.repo} PR #{pr.number}",
-                lambda num=pr.number: self.gh.list_pr_comments(repo_cfg.repo, num),
+                partial(self.gh.list_pr_comments, repo_cfg.repo, pr.number),
             )
             if comments is None:
                 continue
@@ -250,9 +251,7 @@ class ParallelWatcher:
         for chat_key, (busy_meta, pr_batches) in grouped.items():
             self._chats.try_submit(
                 chat_key,
-                lambda rc=repo_cfg, batches=pr_batches: self._run_chat_worker(
-                    rc, batches
-                ),
+                partial(self._run_chat_worker, repo_cfg, pr_batches),
                 meta=busy_meta,
             )
         return {pr.number for pr in prs}
@@ -388,9 +387,7 @@ class ParallelWatcher:
 
             active_slots = self._issues.try_submit(
                 repo_key,
-                lambda rc=repo_cfg, num=issue.number, res=resume: self._run_issue_worker(
-                    rc, num, resume=res
-                ),
+                partial(self._run_issue_worker, repo_cfg, issue.number, resume=resume),
                 meta=(repo_key, issue.number),
             )
             if active_slots is None:
