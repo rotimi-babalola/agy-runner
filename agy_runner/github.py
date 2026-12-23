@@ -53,6 +53,18 @@ class GitHubError(RuntimeError):
         self.transient = transient
 
 
+def _is_missing_label_error(exc: GitHubError) -> bool:
+    """Return True when a non-transient `gh` error reports one or more missing labels."""
+    return not exc.transient and "' not found" in str(exc).lower()
+
+
+def _with_missing_label_hint(exc: GitHubError) -> GitHubError:
+    return GitHubError(
+        f"{exc} (hint: run `agy-runner setup-labels` to create missing GitHub labels)",
+        transient=False,
+    )
+
+
 @dataclass(frozen=True)
 class GitHubIssue:
     number: int
@@ -356,6 +368,42 @@ class GitHubClient:
             retry=True,
         )
 
+    @staticmethod
+    def _build_label_edit_args(
+        repo: str,
+        issue_number: int,
+        *,
+        add: list[str],
+        remove: list[str],
+    ) -> list[str]:
+        args = ["issue", "edit", str(issue_number), "--repo", repo]
+        for lbl in add:
+            args.extend(["--add-label", lbl])
+        for lbl in remove:
+            args.extend(["--remove-label", lbl])
+        return args
+
+    def _get_issue_labels(self, repo: str, issue_number: int) -> set[str]:
+        """Return lowercased label names currently attached to an issue."""
+        out = self._run(
+            [
+                "issue",
+                "view",
+                str(issue_number),
+                "--repo",
+                repo,
+                "--json",
+                "labels",
+            ],
+            retry=True,
+        )
+        data = json.loads(out or "{}")
+        return {
+            str(lbl["name"]).lower()
+            for lbl in (data.get("labels") or [])
+            if isinstance(lbl, dict) and lbl.get("name")
+        }
+
     def update_issue_labels(
         self,
         repo: str,
@@ -364,13 +412,47 @@ class GitHubClient:
         add: list[str] | None = None,
         remove: list[str] | None = None,
     ) -> None:
-        args = ["issue", "edit", str(issue_number), "--repo", repo]
-        for lbl in add or []:
-            args.extend(["--add-label", lbl])
-        for lbl in remove or []:
-            args.extend(["--remove-label", lbl])
-        if len(args) > 5:
+        add_list = list(add or [])
+        remove_list = list(remove or [])
+        args = self._build_label_edit_args(
+            repo, issue_number, add=add_list, remove=remove_list
+        )
+        if len(args) <= 5:
+            return
+        try:
             self._run(args, retry=True)
+        except GitHubError as exc:
+            if not _is_missing_label_error(exc):
+                raise
+            if not remove_list:
+                raise _with_missing_label_hint(exc) from exc
+            try:
+                current_labels = self._get_issue_labels(repo, issue_number)
+            except GitHubError as view_exc:
+                raise exc from view_exc
+            filtered_remove = [
+                lbl for lbl in remove_list if lbl.lower() in current_labels
+            ]
+            if len(filtered_remove) == len(remove_list):
+                raise _with_missing_label_hint(exc) from exc
+            skipped = [lbl for lbl in remove_list if lbl.lower() not in current_labels]
+            LOG.warning(
+                "Skipping absent label(s) %s on %s#%s (run `agy-runner setup-labels` to sync repo labels).",
+                ", ".join(skipped),
+                repo,
+                issue_number,
+            )
+            retry_args = self._build_label_edit_args(
+                repo, issue_number, add=add_list, remove=filtered_remove
+            )
+            if len(retry_args) <= 5:
+                return
+            try:
+                self._run(retry_args, retry=True)
+            except GitHubError as retry_exc:
+                if _is_missing_label_error(retry_exc):
+                    raise _with_missing_label_hint(retry_exc) from retry_exc
+                raise
 
     def comment_on_issue(self, repo: str, issue_number: int, body: str) -> None:
         self._run(

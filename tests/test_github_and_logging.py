@@ -305,6 +305,103 @@ class TestAgyDiagnosticsAndPrompts(unittest.TestCase):
             self.assertEqual(unverified.state, "UNVERIFIED")
             self.assertEqual(mock_run.call_count, 1)
 
+    @patch("agy_runner.github.subprocess.run")
+    def test_update_issue_labels_skips_absent_remove_labels_on_not_found(
+        self, mock_run: MagicMock
+    ) -> None:
+        client = GitHubClient(max_retries=0)
+
+        # 1. Missing label only in `remove` -> inspect current labels and retry with only present ones
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                ["gh"],
+                1,
+                stdout="",
+                stderr="failed to update https://github.com/alice/app/issues/12: 'ai-plan-review' not found",
+            ),
+            subprocess.CompletedProcess(
+                ["gh"],
+                0,
+                stdout=json.dumps({"labels": [{"name": "AI-Needs-Human"}]}),
+                stderr="",
+            ),
+            subprocess.CompletedProcess(["gh"], 0, stdout="", stderr=""),
+        ]
+        with self.assertLogs("agy_runner.github", level="WARNING") as cm:
+            client.update_issue_labels(
+                "alice/app",
+                12,
+                add=["ai-in-progress"],
+                remove=["ai-build", "ai-needs-human", "ai-plan-review", "ai-plan-approved"],
+            )
+        self.assertEqual(mock_run.call_count, 3)
+        retry_cmd = mock_run.call_args_list[2].args[0]
+        self.assertEqual(
+            retry_cmd,
+            [
+                "gh",
+                "issue",
+                "edit",
+                "12",
+                "--repo",
+                "alice/app",
+                "--add-label",
+                "ai-in-progress",
+                "--remove-label",
+                "ai-needs-human",
+            ],
+        )
+        self.assertTrue(any("ai-plan-review" in line and "setup-labels" in line for line in cm.output))
+
+        # 2. Remove-only call where none of the labels are present on the issue becomes a clean no-op
+        mock_run.reset_mock()
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                ["gh"], 1, stdout="", stderr="failed to update issue: 'ai-plan-review' not found"
+            ),
+            subprocess.CompletedProcess(
+                ["gh"], 0, stdout=json.dumps({"labels": []}), stderr=""
+            ),
+        ]
+        with self.assertLogs("agy_runner.github", level="WARNING"):
+            client.update_issue_labels("alice/app", 12, remove=["ai-plan-review", "ai-done"])
+        self.assertEqual(mock_run.call_count, 2)
+
+        # 3. Missing `add` label still raises with a `setup-labels` hint
+        mock_run.reset_mock()
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                ["gh"], 1, stdout="", stderr="failed to update issue: 'ai-plan-review' not found"
+            ),
+            subprocess.CompletedProcess(
+                ["gh"], 0, stdout=json.dumps({"labels": []}), stderr=""
+            ),
+            subprocess.CompletedProcess(
+                ["gh"], 1, stdout="", stderr="failed to update issue: 'ai-plan-review' not found"
+            ),
+        ]
+        with self.assertLogs("agy_runner.github", level="WARNING"):
+            with self.assertRaises(GitHubError) as ctx:
+                client.update_issue_labels(
+                    "alice/app",
+                    12,
+                    add=["ai-plan-review"],
+                    remove=["ai-plan-approved"],
+                )
+        self.assertIn("setup-labels", str(ctx.exception))
+        self.assertIn("ai-plan-review", str(ctx.exception))
+
+        # 4. Non-label 404 error does NOT trigger fallback issue view
+        mock_run.reset_mock()
+        mock_run.side_effect = [
+            subprocess.CompletedProcess(
+                ["gh"], 1, stdout="", stderr="HTTP 404: Not Found"
+            )
+        ]
+        with self.assertRaises(GitHubError):
+            client.update_issue_labels("alice/app", 999, add=["ai-in-progress"], remove=["ai-build"])
+        self.assertEqual(mock_run.call_count, 1)
+
     def test_prompts_steer_gh_away_from_command_substitution_and_scope_tmp_by_repo(
         self,
     ) -> None:
