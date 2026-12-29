@@ -67,6 +67,7 @@ class StackEntry:
     pr_url: str
     status: PRStatus
     last_score: int | None = None
+    sub_issue_closed: bool = False
 
     @property
     def is_terminal(self) -> bool:
@@ -82,6 +83,7 @@ class StackEntry:
             "pr_url": self.pr_url,
             "status": self.status,
             "last_score": self.last_score,
+            "sub_issue_closed": self.sub_issue_closed,
         }
 
     @classmethod
@@ -95,6 +97,7 @@ class StackEntry:
             pr_url=str(data["pr_url"]),
             status=_parse_pr_status(data["status"]),
             last_score=data.get("last_score"),
+            sub_issue_closed=bool(data.get("sub_issue_closed", False)),
         )
 
 

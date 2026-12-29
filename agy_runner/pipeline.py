@@ -31,6 +31,7 @@ from .prompts import (
 )
 from .stack import (
     BOT_MARKER,
+    close_merged_sub_issues,
     finalize_completed_stack,
     issue_worktree_path,
     notify_macos,
@@ -394,8 +395,13 @@ def _implement_and_open_draft_pr(
 
     push_branch(ctx.worktree_dir, branch_name, force_with_lease=force_with_lease)
 
+    issue_link = (
+        f"Closes #{sub_num}"
+        if sub_num != specced_issue.number
+        else f"Implements #{sub_num}"
+    )
     pr_body = (
-        f"Implements #{sub_num} (part of #{specced_issue.number}).\n\n"
+        f"{issue_link} (part of #{specced_issue.number}).\n\n"
         f"Ask me questions anytime by commenting `{ctx.repo_cfg.pr_chat_trigger} ...` on this PR."
     )
     return ctx.gh.create_draft_pr(
@@ -675,6 +681,7 @@ def _finalize_issue_run(
     issue_number = issue.number
 
     if halt_info is not None:
+        close_merged_sub_issues(gh=ctx.gh, repo=repo, issue_state=ctx.run_state)
         ctx.run_state.status = "needs_human"
         ctx.gh.update_issue_labels(
             repo,
@@ -738,6 +745,7 @@ def _finalize_issue_run(
                 exc,
             )
     else:
+        close_merged_sub_issues(gh=ctx.gh, repo=repo, issue_state=ctx.run_state)
         for pr_number in ctx.pending_ready_prs:
             ctx.gh.mark_pr_ready(repo, pr_number)
         stack_md = render_stack_table(
@@ -923,6 +931,7 @@ def run_issue_pipeline(
         )
     except Exception as exc:
         LOG.exception("Pipeline failed on %s#%s", repo_cfg.repo, issue_number)
+        close_merged_sub_issues(gh=gh, repo=repo_cfg.repo, issue_state=run_state)
         run_state.status = "failed"
         state_store.save_issue(run_state)
         try:

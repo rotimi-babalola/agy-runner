@@ -8,7 +8,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 from agy_runner.agy import AgyResult
 from agy_runner.config import AgyConfig, RepoConfig, RunnerConfig
@@ -96,7 +96,7 @@ class TestPostMergeCompletion(unittest.TestCase):
                 )
             self.assertEqual(res2, [])
             self.assertTrue(any("Detected merged PR #50" in line for line in cm_partial.output))
-            gh.close_issue.assert_not_called()
+            gh.close_issue.assert_called_once_with("alice/app", 11, reason="completed")
             mock_remove_wt.assert_not_called()
             gh.update_pr_body.assert_called_once()
             self.assertIn("| merged |", gh.update_pr_body.call_args.args[2])
@@ -105,9 +105,11 @@ class TestPostMergeCompletion(unittest.TestCase):
             assert mid_state is not None
             self.assertEqual(mid_state.status, "ready")
             self.assertEqual(mid_state.stack[0].status, "merged")
+            self.assertTrue(mid_state.stack[0].sub_issue_closed)
             self.assertEqual(mid_state.stack[1].status, "ready")
+            self.assertFalse(mid_state.stack[1].sub_issue_closed)
 
-            # 3. PR #51 merged -> completes issue, closes it, comments, cleans up worktrees.
+            # 3. PR #51 merged -> completes issue, closes #12 and #10 (not #11 again), comments, cleans up worktrees.
             gh.reset_mock()
             pr51_merged = GitHubPR(51, "PR 51", "body", "https://x/51", "ai/issue-10-02", "main", False, "MERGED")
             gh.get_pr.side_effect = lambda _repo, num: pr51_merged
@@ -122,8 +124,15 @@ class TestPostMergeCompletion(unittest.TestCase):
                 )
             self.assertEqual(len(res3), 1)
             self.assertEqual(res3[0].status, "completed")
+            self.assertTrue(all(e.sub_issue_closed for e in res3[0].stack))
             gh.get_pr.assert_called_once_with("alice/app", 51)
-            gh.close_issue.assert_called_once_with("alice/app", 10, reason="completed")
+            self.assertEqual(
+                gh.close_issue.call_args_list,
+                [
+                    call("alice/app", 12, reason="completed"),
+                    call("alice/app", 10, reason="completed"),
+                ],
+            )
             gh.comment_on_issue.assert_called_once()
             comment_body = gh.comment_on_issue.call_args.args[2]
             self.assertIn(BOT_MARKER, comment_body)
@@ -231,7 +240,9 @@ class TestPostMergeCompletion(unittest.TestCase):
             )
             self.assertEqual(len(res), 1)
             self.assertEqual(res[0].status, "closed")
-            gh.close_issue.assert_not_called()
+            gh.close_issue.assert_called_once_with("alice/app", 11, reason="completed")
+            self.assertTrue(res[0].stack[0].sub_issue_closed)
+            self.assertFalse(res[0].stack[1].sub_issue_closed)
             gh.comment_on_issue.assert_not_called()
             mock_remove_wt.assert_called_once_with(repo_cfg.local_path, issue_wt)
 
@@ -271,7 +282,8 @@ class TestPostMergeCompletion(unittest.TestCase):
             assert saved is not None
             self.assertEqual(saved.status, "needs_human")
             self.assertEqual(saved.stack[0].status, "merged")
-            gh.close_issue.assert_not_called()
+            self.assertTrue(saved.stack[0].sub_issue_closed)
+            gh.close_issue.assert_called_once_with("alice/app", 11, reason="completed")
             mock_remove_wt.assert_not_called()
 
     @patch("agy_runner.stack.remove_worktree", return_value=True)
@@ -326,6 +338,7 @@ class TestPostMergeCompletion(unittest.TestCase):
             assert mid is not None
             self.assertEqual(mid.status, "ready")
             self.assertEqual(mid.stack[0].status, "merged")
+            self.assertFalse(mid.stack[0].sub_issue_closed)
             mock_remove_wt.assert_not_called()
 
             # 2. Second poll succeeds even if removing labels raises; zero redundant get_pr calls.
@@ -342,9 +355,16 @@ class TestPostMergeCompletion(unittest.TestCase):
                 )
             self.assertEqual(len(res2), 1)
             self.assertEqual(res2[0].status, "completed")
+            self.assertTrue(res2[0].stack[0].sub_issue_closed)
             self.assertTrue(any("Failed removing runner labels" in line for line in cm_warn.output))
             gh.get_pr.assert_not_called()
-            gh.close_issue.assert_called_once_with("alice/app", 10, reason="completed")
+            self.assertEqual(
+                gh.close_issue.call_args_list,
+                [
+                    call("alice/app", 11, reason="completed"),
+                    call("alice/app", 10, reason="completed"),
+                ],
+            )
             mock_remove_wt.assert_called_once_with(repo_cfg.local_path, issue_wt)
 
     @patch("agy_runner.stack.remove_worktree", return_value=True)
@@ -468,9 +488,15 @@ class TestPostMergeCompletion(unittest.TestCase):
             assert saved_dry is not None
             self.assertEqual(saved_dry.status, "ready")
 
-            # Real poll_once completes and closes the issue.
+            # Real poll_once completes and closes sub-ticket and parent issue.
             poll_once(config=cfg, gh=gh, agy=MagicMock(), state_store=store, dry_run=False)
-            gh.close_issue.assert_called_once_with("alice/app", 10, reason="completed")
+            self.assertEqual(
+                gh.close_issue.call_args_list,
+                [
+                    call("alice/app", 11, reason="completed"),
+                    call("alice/app", 10, reason="completed"),
+                ],
+            )
             mock_remove_wt.assert_called_once_with(repo_cfg.local_path, issue_wt)
             saved_done = store.get_issue("alice/app", 10)
             assert saved_done is not None
@@ -576,6 +602,16 @@ class TestPostMergeCompletion(unittest.TestCase):
             self.assertEqual(result.status, "ready")
             # Ticket #13 must branch off origin/main, NOT PR #51's stale deleted base_ref!
             self.assertEqual(mock_checkout.call_args.kwargs["base_ref"], "origin/main")
+            self.assertEqual(
+                gh.close_issue.call_args_list,
+                [
+                    call("alice/app", 11, reason="completed"),
+                    call("alice/app", 12, reason="completed"),
+                ],
+            )
+            self.assertTrue(result.stack[0].sub_issue_closed)
+            self.assertTrue(result.stack[1].sub_issue_closed)
+            self.assertFalse(result.stack[2].sub_issue_closed)
             self.assertTrue(
                 any("Finished alice/app#10 (status=ready)" in line for line in cm.output)
             )
@@ -697,7 +733,13 @@ class TestPostMergeCompletion(unittest.TestCase):
             )
 
             self.assertEqual(result.status, "completed")
-            gh.close_issue.assert_called_once_with("alice/app", 10, reason="completed")
+            self.assertEqual(
+                gh.close_issue.call_args_list,
+                [
+                    call("alice/app", 11, reason="completed"),
+                    call("alice/app", 10, reason="completed"),
+                ],
+            )
             mock_remove_wt.assert_called_once_with(repo_cfg.local_path, issue_wt)
 
     @patch("agy_runner.pipeline.ensure_worktree")
