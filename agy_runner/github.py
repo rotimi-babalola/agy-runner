@@ -58,6 +58,21 @@ def _is_missing_label_error(exc: GitHubError) -> bool:
     return not exc.transient and "' not found" in str(exc).lower()
 
 
+_MISSING_ISSUE_MARKERS = (
+    "could not resolve to an issue",
+    "was deleted",
+    "http 410",
+)
+
+
+def is_missing_issue_error(exc: GitHubError) -> bool:
+    """Return True when a non-transient GitHub error specifically indicates the issue does not exist."""
+    if exc.transient:
+        return False
+    lowered = str(exc).lower()
+    return any(marker in lowered for marker in _MISSING_ISSUE_MARKERS)
+
+
 def _with_missing_label_hint(exc: GitHubError) -> GitHubError:
     return GitHubError(
         f"{exc} (hint: run `agy-runner setup-labels` to create missing GitHub labels)",

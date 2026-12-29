@@ -931,6 +931,7 @@ def run_issue_pipeline(
         )
     except Exception as exc:
         LOG.exception("Pipeline failed on %s#%s", repo_cfg.repo, issue_number)
+        close_merged_sub_issues(gh=gh, repo=repo_cfg.repo, issue_state=run_state)
         run_state.status = "failed"
         state_store.save_issue(run_state)
         try:

@@ -9,7 +9,7 @@ from typing import Literal
 
 from .config import RepoConfig, RunnerConfig
 from .git_ops import remove_worktree
-from .github import GitHubClient, GitHubError
+from .github import GitHubClient, GitHubError, is_missing_issue_error
 from .state import (
     IssueRunState,
     IssueStatus,
@@ -25,21 +25,6 @@ STACK_START = "<!-- agy-stack-start -->"
 STACK_END = "<!-- agy-stack-end -->"
 
 StackOutcome = Literal["complete", "closed", "active"]
-_MISSING_ISSUE_MARKERS = (
-    "could not resolve to an issue",
-    "not found",
-    "http 404",
-    "http 410",
-    "was deleted",
-)
-
-
-def _is_missing_issue_error(exc: GitHubError) -> bool:
-    """Return True when a non-transient GitHub error indicates the issue does not exist."""
-    if exc.transient:
-        return False
-    lowered = str(exc).lower()
-    return any(marker in lowered for marker in _MISSING_ISSUE_MARKERS)
 
 
 def _needs_sub_issue_close(entry: StackEntry, parent_issue: int) -> bool:
@@ -88,7 +73,7 @@ def close_merged_sub_issues(
         try:
             gh.close_issue(repo, sub_num, reason="completed")
         except GitHubError as exc:
-            if _is_missing_issue_error(exc):
+            if is_missing_issue_error(exc):
                 LOG.warning(
                     "Sub-ticket %s#%s (for merged PR #%s) was not found on GitHub; skipping close: %s",
                     repo,
@@ -360,6 +345,55 @@ def _apply_stack_updates(
     return state_store.update_issue(repo, parent_issue, _updater)
 
 
+def _sync_merged_sub_issues(
+    *,
+    gh: GitHubClient,
+    repo: str,
+    state_store: StateStore,
+    issue_state: IssueRunState,
+    status_updates: dict[int, PRStatus] | None = None,
+    allowed_statuses: frozenset[IssueStatus] = RECONCILABLE_ISSUE_STATUSES,
+) -> tuple[IssueRunState | None, list[int]]:
+    """Verify persisted state, close unclosed merged sub-tickets, and atomically persist progress."""
+    updates = status_updates or {}
+    expected_stack_size = len(issue_state.stack)
+    current = state_store.get_issue(repo, issue_state.parent_issue)
+    if (
+        current is None
+        or current.status not in allowed_statuses
+        or len(current.stack) != expected_stack_size
+    ):
+        return None, []
+
+    closed_sub_issues: set[int] = set()
+    failed_sub_issues: list[int] = []
+    if _unclosed_merged_sub_issues(issue_state):
+        already_closed = {
+            entry.sub_issue_number
+            for entry in current.stack
+            if entry.sub_issue_closed
+        }
+        closed_sub_issues, failed_sub_issues = close_merged_sub_issues(
+            gh=gh,
+            repo=repo,
+            issue_state=issue_state,
+            already_closed=already_closed,
+        )
+
+    if updates or closed_sub_issues:
+        persisted = _apply_stack_updates(
+            state_store=state_store,
+            repo=repo,
+            parent_issue=issue_state.parent_issue,
+            status_updates=updates,
+            closed_sub_issues=closed_sub_issues,
+            allowed_statuses=allowed_statuses,
+            expected_stack_size=expected_stack_size,
+        )
+        return persisted, failed_sub_issues
+    return current, failed_sub_issues
+
+
 def finalize_completed_stack(
     *,
     config: RunnerConfig,
@@ -371,23 +405,17 @@ def finalize_completed_stack(
     allowed_statuses: frozenset[IssueStatus] = RECONCILABLE_ISSUE_STATUSES,
 ) -> IssueRunState | None:
     """Close merged sub-tickets and parent issue, post summary, remove labels, clean worktrees, mark completed."""
-    updates = status_updates or {}
     expected_stack_size = len(issue_state.stack)
-
-    # Re-verify current persisted state before mutating GitHub so a concurrent run isn't clobbered.
-    current = state_store.get_issue(repo_cfg.repo, issue_state.parent_issue)
-    if current is None or current.status not in allowed_statuses or len(current.stack) != expected_stack_size:
-        return None
-
-    already_closed = {
-        entry.sub_issue_number for entry in current.stack if entry.sub_issue_closed
-    }
-    closed_sub_issues, failed_sub_issues = close_merged_sub_issues(
+    synced, failed_sub_issues = _sync_merged_sub_issues(
         gh=gh,
         repo=repo_cfg.repo,
+        state_store=state_store,
         issue_state=issue_state,
-        already_closed=already_closed,
+        status_updates=status_updates,
+        allowed_statuses=allowed_statuses,
     )
+    if synced is None:
+        return None
     if failed_sub_issues:
         failed_refs = ", ".join(f"#{num}" for num in failed_sub_issues)
         LOG.warning(
@@ -397,71 +425,51 @@ def finalize_completed_stack(
             issue_state.parent_issue,
             failed_refs,
         )
-        if updates or closed_sub_issues:
-            _apply_stack_updates(
-                state_store=state_store,
-                repo=repo_cfg.repo,
-                parent_issue=issue_state.parent_issue,
-                status_updates=updates,
-                closed_sub_issues=closed_sub_issues,
-                allowed_statuses=allowed_statuses,
-            )
         return None
 
+    has_sub_tickets = any(
+        entry.sub_issue_number > 0 and entry.sub_issue_number != issue_state.parent_issue
+        for entry in synced.stack
+    )
+    closed_clause = "this issue and its sub-ticket(s)" if has_sub_tickets else "this issue"
+    closed_summary = "issue and sub-ticket(s)" if has_sub_tickets else "issue"
+
     stack_md = render_stack_table(
-        parent_issue=issue_state.parent_issue, stack=issue_state.stack
+        parent_issue=synced.parent_issue, stack=synced.stack
     )
     try:
-        gh.close_issue(repo_cfg.repo, issue_state.parent_issue, reason="completed")
+        gh.close_issue(repo_cfg.repo, synced.parent_issue, reason="completed")
         gh.comment_on_issue(
             repo_cfg.repo,
-            issue_state.parent_issue,
+            synced.parent_issue,
             (
                 f"{BOT_MARKER}\n"
-                f"All **{len(issue_state.stack)}** stacked PR(s) for "
-                f"#{issue_state.parent_issue} have been merged — automation complete!\n\n"
+                f"All **{len(synced.stack)}** stacked PR(s) for "
+                f"#{synced.parent_issue} have been merged — automation complete!\n\n"
                 f"{stack_md}\n\n"
-                "Closed this issue and its sub-ticket(s), and cleaned up local worktree(s)."
+                f"Closed {closed_clause}, and cleaned up local worktree(s)."
             ),
         )
     except GitHubError as exc:
         LOG.warning(
             "Failed finalizing merged stack on GitHub for %s#%s (will retry next tick): %s",
             repo_cfg.repo,
-            issue_state.parent_issue,
+            synced.parent_issue,
             exc,
         )
-        if updates or closed_sub_issues:
-            _apply_stack_updates(
-                state_store=state_store,
-                repo=repo_cfg.repo,
-                parent_issue=issue_state.parent_issue,
-                status_updates=updates,
-                closed_sub_issues=closed_sub_issues,
-                allowed_statuses=allowed_statuses,
-            )
         return None
     except Exception:
         LOG.exception(
             "Failed finalizing merged stack on GitHub for %s#%s; will retry on next poll.",
             repo_cfg.repo,
-            issue_state.parent_issue,
+            synced.parent_issue,
         )
-        if updates or closed_sub_issues:
-            _apply_stack_updates(
-                state_store=state_store,
-                repo=repo_cfg.repo,
-                parent_issue=issue_state.parent_issue,
-                status_updates=updates,
-                closed_sub_issues=closed_sub_issues,
-                allowed_statuses=allowed_statuses,
-            )
         return None
 
     try:
         gh.update_issue_labels(
             repo_cfg.repo,
-            issue_state.parent_issue,
+            synced.parent_issue,
             remove=[
                 repo_cfg.done_label,
                 repo_cfg.in_progress_label,
@@ -472,23 +480,21 @@ def finalize_completed_stack(
         LOG.warning(
             "Failed removing runner labels from completed issue %s#%s: %s",
             repo_cfg.repo,
-            issue_state.parent_issue,
+            synced.parent_issue,
             exc,
         )
     except Exception:
         LOG.warning(
             "Failed removing runner labels from completed issue %s#%s",
             repo_cfg.repo,
-            issue_state.parent_issue,
+            synced.parent_issue,
             exc_info=True,
         )
 
     persisted = _apply_stack_updates(
         state_store=state_store,
         repo=repo_cfg.repo,
-        parent_issue=issue_state.parent_issue,
-        status_updates=updates,
-        closed_sub_issues=closed_sub_issues,
+        parent_issue=synced.parent_issue,
         allowed_statuses=allowed_statuses,
         new_issue_status="completed",
         expected_stack_size=expected_stack_size,
@@ -500,17 +506,18 @@ def finalize_completed_stack(
     pr_refs = ", ".join(f"#{entry.pr_number}" for entry in persisted.stack)
     LOG.info(
         "Automation complete for %s#%s: all %d stacked PR(s) merged (%s). "
-        "Closed issue and sub-ticket(s), and cleaned up %d worktree(s).",
+        "Closed %s, and cleaned up %d worktree(s).",
         repo_cfg.repo,
         persisted.parent_issue,
         len(persisted.stack),
         pr_refs,
+        closed_summary,
         removed_wt,
     )
     if config.notify_macos:
         notify_macos(
             f"agy-runner: Completed ({repo_cfg.repo}#{persisted.parent_issue})",
-            f"All {len(persisted.stack)} stacked PR(s) merged. Issue and sub-ticket(s) closed.",
+            f"All {len(persisted.stack)} stacked PR(s) merged. {closed_summary.capitalize()} closed.",
         )
     return persisted
 
@@ -519,49 +526,16 @@ def _finalize_closed_stack(
     *,
     config: RunnerConfig,
     repo_cfg: RepoConfig,
-    gh: GitHubClient,
     state_store: StateStore,
     issue_state: IssueRunState,
-    status_updates: dict[int, PRStatus],
 ) -> IssueRunState | None:
-    """Close any merged sub-tickets, stop tracking a closed stack, then clean worktrees."""
-    expected_stack_size = len(issue_state.stack)
-    current = state_store.get_issue(repo_cfg.repo, issue_state.parent_issue)
-    if (
-        current is None
-        or current.status not in RECONCILABLE_ISSUE_STATUSES
-        or len(current.stack) != expected_stack_size
-    ):
-        return None
-
-    already_closed = {
-        entry.sub_issue_number for entry in current.stack if entry.sub_issue_closed
-    }
-    closed_sub_issues, failed_sub_issues = close_merged_sub_issues(
-        gh=gh,
-        repo=repo_cfg.repo,
-        issue_state=issue_state,
-        already_closed=already_closed,
-    )
-    if failed_sub_issues:
-        if status_updates or closed_sub_issues:
-            _apply_stack_updates(
-                state_store=state_store,
-                repo=repo_cfg.repo,
-                parent_issue=issue_state.parent_issue,
-                status_updates=status_updates,
-                closed_sub_issues=closed_sub_issues,
-            )
-        return None
-
+    """Stop tracking a closed stack and clean up its worktrees."""
     persisted = _apply_stack_updates(
         state_store=state_store,
         repo=repo_cfg.repo,
         parent_issue=issue_state.parent_issue,
-        status_updates=status_updates,
-        closed_sub_issues=closed_sub_issues,
         new_issue_status="closed",
-        expected_stack_size=expected_stack_size,
+        expected_stack_size=len(issue_state.stack),
     )
     if persisted is None:
         return None
@@ -631,54 +605,53 @@ def reconcile_merged_stacks(
                 )
             continue
 
+        if outcome == "active" and not status_updates and not pending_sub_issues:
+            continue
+
+        synced, failed_sub_issues = _sync_merged_sub_issues(
+            gh=gh,
+            repo=repo_cfg.repo,
+            state_store=state_store,
+            issue_state=issue_state,
+            status_updates=status_updates,
+        )
+        if synced is None:
+            continue
+
         if outcome == "complete":
+            if failed_sub_issues:
+                failed_refs = ", ".join(f"#{num}" for num in failed_sub_issues)
+                LOG.warning(
+                    "Failed finalizing merged stack on GitHub for %s#%s (could not close sub-ticket(s) %s; "
+                    "will retry next tick).",
+                    repo_cfg.repo,
+                    synced.parent_issue,
+                    failed_refs,
+                )
+                continue
             done = finalize_completed_stack(
                 config=config,
                 repo_cfg=repo_cfg,
                 gh=gh,
                 state_store=state_store,
-                issue_state=issue_state,
-                status_updates=status_updates,
+                issue_state=synced,
             )
             if done is not None:
                 finalized.append(done)
         elif outcome == "closed":
+            if failed_sub_issues:
+                continue
             closed = _finalize_closed_stack(
                 config=config,
                 repo_cfg=repo_cfg,
-                gh=gh,
                 state_store=state_store,
-                issue_state=issue_state,
-                status_updates=status_updates,
+                issue_state=synced,
             )
             if closed is not None:
                 finalized.append(closed)
-        elif status_updates or pending_sub_issues:
-            current = state_store.get_issue(repo_cfg.repo, issue_state.parent_issue)
-            if current is None or current.status not in RECONCILABLE_ISSUE_STATUSES:
-                continue
-            already_closed = {
-                entry.sub_issue_number
-                for entry in current.stack
-                if entry.sub_issue_closed
-            }
-            closed_sub_issues, _failed_sub_issues = close_merged_sub_issues(
-                gh=gh,
-                repo=repo_cfg.repo,
-                issue_state=issue_state,
-                already_closed=already_closed,
+        elif status_updates:
+            sync_stack_tables(
+                gh, repo_cfg.repo, synced.parent_issue, synced.stack
             )
-            if status_updates or closed_sub_issues:
-                updated = _apply_stack_updates(
-                    state_store=state_store,
-                    repo=repo_cfg.repo,
-                    parent_issue=issue_state.parent_issue,
-                    status_updates=status_updates,
-                    closed_sub_issues=closed_sub_issues,
-                )
-                if updated is not None and status_updates:
-                    sync_stack_tables(
-                        gh, repo_cfg.repo, updated.parent_issue, updated.stack
-                    )
 
     return finalized
